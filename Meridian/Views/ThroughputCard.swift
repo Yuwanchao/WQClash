@@ -25,7 +25,7 @@ struct ThroughputCard: View {
             .focusable(!embedded)
             .focusEffectDisabled()
             .accessibilityIdentifier("window.trigger")
-            .popover(isPresented: $menu,arrowEdge: .bottom) {
+            .meridianPopover(isPresented: $menu, arrowEdge: .bottom, scheme: store.theme.scheme) {
                 VStack(spacing: 2) {
                     ForEach([10,30,60],id: \.self) { time in
                         GhostRow(title: "最近 " + windowText(time),selected: time == store.minutes) {

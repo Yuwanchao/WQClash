@@ -319,7 +319,6 @@ private struct CommandView: View {
             }.padding(.horizontal, 16).frame(height: 36)
         }
         .frame(width: 520,height: 402)
-        .background(Atmosphere().clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous)))
         .meridianGlass(.popover, cornerRadius: 18)
         .visualBase().preferredColorScheme(model.store.theme.scheme)
         .task {

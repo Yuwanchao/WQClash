@@ -154,7 +154,7 @@ struct NodePickerBar: View {
                 }
                 .buttonStyle(SoftPress()).focusEffectDisabled().help("查看全部地区")
                 .accessibilityIdentifier("nodes.regions").accessibilityLabel("查看全部地区")
-                .popover(isPresented:$showRegions,arrowEdge:.bottom) {
+                .meridianPopover(isPresented:$showRegions,arrowEdge:.bottom) {
                     RegionPickerMenu(counts:counts,saved:saved,selected:filter.scope) { scope in
                         filter.scope = scope
                         showRegions = false
@@ -230,7 +230,7 @@ struct NodePickerBar: View {
         }
         .buttonStyle(SoftPress()).fixedSize().accessibilityIdentifier("nodes.order")
         .accessibilityLabel("排序与筛选，\(filter.order.rawValue)" + (filter.hideFailed ? "，隐藏失败节点" : ""))
-        .popover(isPresented: $showOrder, arrowEdge: .bottom) {
+        .meridianPopover(isPresented: $showOrder, arrowEdge: .bottom) {
             VStack(spacing: 2) {
                 ForEach(NodeFilter.Order.allCases, id: \.self) { value in
                     GhostRow(title: value.rawValue, icon: value == .latency ? "bolt" : "list.number", selected: filter.order == value) {
@@ -259,7 +259,7 @@ struct NodePickerBar: View {
                         .background {
                             if item == density {
                                 thumbShape
-                                    .fill(scheme == .dark ? Color.white.opacity(0.15) : Color.white)
+                                    .fill(MeridianSurfaceFill.activePill(dark: scheme == .dark))
                                     .shadow(color: .black.opacity(0.08), radius: 1.5, y: 1)
                             }
                         }
