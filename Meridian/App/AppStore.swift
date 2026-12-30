@@ -301,11 +301,13 @@ enum AppSheet: Identifiable {
 
     func toast(_ text: String) {
         messageTimer?.cancel()
-        withAnimation(.easeOut(duration: 0.17)) { message = text }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { message = text }
         messageTimer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2.6))
             guard !Task.isCancelled else { return }
-            withAnimation(.easeIn(duration: 0.17)) { self?.message = nil }
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            withAnimation(reduceMotion ? nil : .easeIn(duration: 0.17)) { self?.message = nil }
         }
     }
 

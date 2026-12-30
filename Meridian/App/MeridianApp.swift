@@ -331,7 +331,7 @@ struct Workspace: View {
                 .padding(.horizontal, 14).padding(.vertical, 8.5)
                 .meridianGlass(.popover, cornerRadius: 18)
                 .padding(.top, 12)
-                .transition(.move(edge: .top).combined(with: .opacity))
+                .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .top).combined(with: .opacity))
                 .allowsHitTesting(false)
             }
         }

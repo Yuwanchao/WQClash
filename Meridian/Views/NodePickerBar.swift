@@ -59,6 +59,7 @@ struct NodePickerBar: View {
     @State private var availableWidth: CGFloat = 0
     @FocusState private var searching: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 10) {
@@ -143,7 +144,7 @@ struct NodePickerBar: View {
                 .mask(LinearGradient(stops:[.init(color:.black,location:0.96),.init(color:overflow ? .clear : .black,location:1)],
                                      startPoint:.leading,endPoint:.trailing))
                 .onChange(of:filter.scope) { _,scope in
-                    withAnimation(.easeOut(duration:0.17)) { scroll.scrollTo(scope,anchor:.center) }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { scroll.scrollTo(scope,anchor:.center) }
                 }
             }
             if overflow {

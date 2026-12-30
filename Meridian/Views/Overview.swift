@@ -771,6 +771,7 @@ private struct InspectorCandidateRow: View {
     @State private var hover = false
     @FocusState private var focused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let dark = scheme == .dark
@@ -866,7 +867,7 @@ private struct InspectorCandidateRow: View {
                 lineWidth: 0.75
             )
         )
-        .animation(.easeOut(duration: 0.14), value: hover)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hover)
         .onHover { enter in
             hover = enter
             if enter { store.hoveredID = node.id }
@@ -886,6 +887,7 @@ struct CandidateLabel: View {
     var inMenu = false
     @State private var hover = false
     @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let pending = store.pendingNodeID == node.id && store.pendingGroup == store.primaryGroup
@@ -936,7 +938,7 @@ struct CandidateLabel: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(pending || focused ? P.sky.opacity(0.45) : .clear, lineWidth: 0.8)
         )
-        .animation(.easeOut(duration: 0.14), value: hover)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hover)
         .contentShape(Rectangle())
         .onHover { enter in
             hover = enter
