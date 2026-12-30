@@ -232,4 +232,168 @@ struct AppUpdateTests {
         #expect(postUpgrade == nil)
         #expect(!FileManager.default.fileExists(atPath: staged.stageDirectory.path))
     }
+
+    @Test func concurrentRestoreCachedStageAndCheckAndStagePreserveTempStaging() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("wqclash-update-race-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let key = Curve25519.Signing.PrivateKey()
+        let privB64 = key.rawRepresentation.base64EncodedString()
+        let pubB64 = key.publicKey.rawRepresentation.base64EncodedString()
+
+        let zipData = try await makeSignedDummyAppZip(in: tempRoot, version: "1.6.3", build: 32)
+        let sha = AppUpdateSecurity.sha256Hex(zipData)
+        let downloadURL = "https://github.com/Yuwanchao/WQClash/releases/download/v1.6.3/WQClash-macOS.zip"
+
+        let manifest = try AppUpdateManifest.sign(
+            version: "1.6.3",
+            build: 32,
+            publishedAt: "2026-12-30T08:00:00Z",
+            minimumSystemVersion: "14.0",
+            downloadURL: downloadURL,
+            sha256: sha,
+            size: zipData.count,
+            notes: "- 并发序列化回归测试",
+            privateKeyBase64: privB64
+        )
+        let manifestJSON = try JSONEncoder().encode(manifest)
+        let transport = BlockingUpdateTransport(manifestData: manifestJSON, archiveBytes: zipData)
+        let coordinator = AppUpdateCoordinator(root: tempRoot, transport: transport)
+
+        let checkTask = Task {
+            try await coordinator.checkAndStage(
+                repository: "Yuwanchao/WQClash",
+                publicKeyBase64: pubB64,
+                currentVersion: "1.6.2",
+                currentBuild: 31
+            )
+        }
+
+        await transport.waitUntilDownloadStarts()
+
+        let updatesDir = tempRoot.appendingPathComponent("Updates", isDirectory: true)
+        let entriesBeforeRestore = try FileManager.default.contentsOfDirectory(
+            at: updatesDir,
+            includingPropertiesForKeys: nil
+        )
+        #expect(entriesBeforeRestore.contains { $0.lastPathComponent.hasPrefix("tmp-") })
+
+        let restoreTask = Task {
+            await coordinator.restoreCachedStage(
+                currentVersion: "1.6.2",
+                currentBuild: 31,
+                publicKeyBase64: pubB64
+            )
+        }
+
+        try await Task.sleep(for: .milliseconds(80))
+        let entriesDuringRestore = try FileManager.default.contentsOfDirectory(
+            at: updatesDir,
+            includingPropertiesForKeys: nil
+        )
+        #expect(entriesDuringRestore.contains { $0.lastPathComponent.hasPrefix("tmp-") })
+
+        await transport.releaseDownload()
+
+        let outcome = try await checkTask.value
+        guard case .ready(let staged) = outcome else {
+            Issue.record("Expected ready staged update after concurrent restoreCachedStage")
+            return
+        }
+        let restored = await restoreTask.value
+        #expect(restored == staged)
+        #expect(FileManager.default.fileExists(atPath: staged.appURL.path))
+    }
+
+    @Test func runSystemToolCancelsWatchdogAndReleasesProcessOnFastExit() async throws {
+        weak var weakProcess: Process?
+        let status: Int32
+        do {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+            process.arguments = []
+            process.environment = ["PATH": "/usr/bin:/bin"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            weakProcess = process
+            status = try await AppUpdateBundleValidator.runSystemToolProcess(process, timeoutSeconds: 60)
+        }
+        #expect(status == 0)
+        for _ in 0..<50 where weakProcess != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(weakProcess == nil)
+    }
+
+    @Test func runSystemToolPropagatesParentTaskCancellation() async throws {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let task = Task {
+            try await AppUpdateBundleValidator.runSystemTool(
+                "/bin/sleep",
+                arguments: ["30"],
+                timeoutSeconds: 60
+            )
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        _ = try? await task.value
+        let elapsed = clock.now - start
+        #expect(elapsed < .seconds(5))
+    }
+}
+
+private actor BlockingUpdateTransport: AppUpdateTransport {
+    private let manifestData: Data
+    private let archiveBytes: Data
+    private var downloadStarted = false
+    private var downloadReleased = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(manifestData: Data, archiveBytes: Data) {
+        self.manifestData = manifestData
+        self.archiveBytes = archiveBytes
+    }
+
+    func waitUntilDownloadStarts() async {
+        if downloadStarted { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func releaseDownload() {
+        downloadReleased = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    func fetchManifest(from url: URL, proxyPort: UInt16?) async throws -> Data? {
+        manifestData
+    }
+
+    func downloadArchive(
+        from url: URL,
+        to destination: URL,
+        expectedBytes: Int,
+        proxyPort: UInt16?,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        downloadStarted = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+        if !downloadReleased {
+            await withCheckedContinuation { releaseWaiters.append($0) }
+        }
+        onProgress(0.5)
+        try archiveBytes.write(to: destination, options: .atomic)
+        onProgress(1.0)
+    }
 }

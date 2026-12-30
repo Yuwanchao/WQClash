@@ -693,59 +693,121 @@ public struct GitHubUpdateTransport: AppUpdateTransport {
 }
 
 public enum AppUpdateBundleValidator {
-    public static func runSystemTool(_ executablePath: String, arguments: [String], timeoutSeconds: Double = 30) async throws -> Int32 {
-        try await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executablePath)
-            process.arguments = arguments
-            process.environment = ["PATH": "/usr/bin:/bin"]
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+    private struct ToolRunState: Sendable {
+        var resumed = false
+        var cancelled = false
+        var watchdog: Task<Void, Never>?
+    }
 
+    public static func runSystemTool(_ executablePath: String, arguments: [String], timeoutSeconds: Double = 30) async throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        process.environment = ["PATH": "/usr/bin:/bin"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        return try await runSystemToolProcess(process, timeoutSeconds: timeoutSeconds)
+    }
+
+    internal static func runSystemToolProcess(_ process: Process, timeoutSeconds: Double = 30) async throws -> Int32 {
+        let runner = Task.detached(priority: .utility) {
+            let state = OSAllocatedUnfairLock(initialState: ToolRunState())
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
-                    let resumed = OSAllocatedUnfairLock(initialState: false)
-                    process.terminationHandler = { finished in
-                        let shouldResume = resumed.withLock { done -> Bool in
-                            if done { return false }
-                            done = true
+                    if Task.isCancelled {
+                        let shouldResume = state.withLock { current -> Bool in
+                            current.cancelled = true
+                            if current.resumed { return false }
+                            current.resumed = true
                             return true
                         }
+                        if shouldResume {
+                            continuation.resume(throwing: CancellationError())
+                        }
+                        return
+                    }
+
+                    process.terminationHandler = { finished in
+                        let (shouldResume, watchdog) = state.withLock { current -> (Bool, Task<Void, Never>?) in
+                            let task = current.watchdog
+                            current.watchdog = nil
+                            if current.resumed { return (false, task) }
+                            current.resumed = true
+                            return (true, task)
+                        }
+                        watchdog?.cancel()
                         if shouldResume {
                             continuation.resume(returning: finished.terminationStatus)
                         }
                     }
+
                     do {
                         try process.run()
                     } catch {
-                        let shouldResume = resumed.withLock { done -> Bool in
-                            if done { return false }
-                            done = true
-                            return true
+                        let (shouldResume, watchdog) = state.withLock { current -> (Bool, Task<Void, Never>?) in
+                            let task = current.watchdog
+                            current.watchdog = nil
+                            if current.resumed { return (false, task) }
+                            current.resumed = true
+                            return (true, task)
                         }
+                        watchdog?.cancel()
                         if shouldResume {
                             continuation.resume(throwing: error)
                         }
                         return
                     }
-                    Task.detached(priority: .utility) {
-                        try? await Task.sleep(for: .milliseconds(Int(timeoutSeconds * 1000)))
-                        if process.isRunning {
-                            process.terminate()
-                            try? await Task.sleep(for: .milliseconds(300))
-                            if process.isRunning {
-                                Darwin.kill(process.processIdentifier, SIGKILL)
+
+                    let shouldStartWatchdog = state.withLock { !$0.resumed && !$0.cancelled }
+                    if shouldStartWatchdog {
+                        let timeoutMs = max(1, Int(timeoutSeconds * 1000))
+                        let watchdog = Task.detached(priority: .utility) { [weak process] in
+                            do {
+                                try await Task.sleep(for: .milliseconds(timeoutMs))
+                            } catch {
+                                return
                             }
+                            guard !Task.isCancelled, let process, process.isRunning else { return }
+                            process.terminate()
+                            do {
+                                try await Task.sleep(for: .milliseconds(300))
+                            } catch {
+                                return
+                            }
+                            guard !Task.isCancelled, process.isRunning else { return }
+                            Darwin.kill(process.processIdentifier, SIGKILL)
+                        }
+                        let shouldCancelImmediately = state.withLock { current -> Bool in
+                            if current.resumed || current.cancelled {
+                                return true
+                            }
+                            current.watchdog = watchdog
+                            return false
+                        }
+                        if shouldCancelImmediately {
+                            watchdog.cancel()
                         }
                     }
                 }
             } onCancel: {
+                let watchdog = state.withLock { current -> Task<Void, Never>? in
+                    current.cancelled = true
+                    let task = current.watchdog
+                    current.watchdog = nil
+                    return task
+                }
+                watchdog?.cancel()
                 if process.isRunning {
                     process.terminate()
                 }
             }
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await runner.value
+        } onCancel: {
+            runner.cancel()
+        }
     }
 
     private static func containsEscapingSymlink(in root: URL) -> Bool {
@@ -826,10 +888,52 @@ public enum AppUpdateBundleValidator {
 public actor AppUpdateCoordinator {
     private let updatesRoot: URL
     private let transport: any AppUpdateTransport
+    private var isOperationInFlight = false
+    private var operationWaiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
     public init(root: URL, transport: any AppUpdateTransport = GitHubUpdateTransport()) {
         self.updatesRoot = root.appendingPathComponent("Updates", isDirectory: true)
         self.transport = transport
+    }
+
+    private func acquireOperationSlot() async -> Bool {
+        if Task.isCancelled { return false }
+        if !isOperationInFlight {
+            isOperationInFlight = true
+            return true
+        }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if !isOperationInFlight {
+                    isOperationInFlight = true
+                    continuation.resume(returning: true)
+                    return
+                }
+                operationWaiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelOperationWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelOperationWaiter(id: UUID) {
+        guard let index = operationWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = operationWaiters.remove(at: index)
+        waiter.continuation.resume(returning: false)
+    }
+
+    private func releaseOperationSlot() {
+        if operationWaiters.isEmpty {
+            isOperationInFlight = false
+        } else {
+            let next = operationWaiters.removeFirst()
+            next.continuation.resume(returning: true)
+        }
     }
 
     private static func stageFolderName(for manifest: AppUpdateManifest) -> String {
@@ -858,6 +962,10 @@ public actor AppUpdateCoordinator {
         verifyCodeSignature: Bool = true,
         allowLoopbackURL: Bool = false
     ) async -> StagedAppUpdate? {
+        guard await acquireOperationSlot() else { return nil }
+        defer { releaseOperationSlot() }
+        guard !Task.isCancelled else { return nil }
+
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: updatesRoot,
             includingPropertiesForKeys: nil
@@ -866,6 +974,7 @@ public actor AppUpdateCoordinator {
         }
         var best: StagedAppUpdate?
         for folder in entries {
+            guard !Task.isCancelled else { return nil }
             if folder.lastPathComponent.hasPrefix("tmp-") {
                 try? FileManager.default.removeItem(at: folder)
                 continue
@@ -889,6 +998,7 @@ public actor AppUpdateCoordinator {
                       expectedBundleID: expectedBundleID,
                       verifyCodeSignature: verifyCodeSignature
                   )) != nil else {
+                if Task.isCancelled { return nil }
                 try? FileManager.default.removeItem(at: folder)
                 continue
             }
@@ -925,6 +1035,12 @@ public actor AppUpdateCoordinator {
         allowLoopbackURL: Bool = false,
         onDownloading: @escaping @Sendable (AppUpdateManifest, Double) -> Void = { _, _ in }
     ) async throws -> AppUpdateCheckOutcome {
+        guard await acquireOperationSlot() else {
+            throw CancellationError()
+        }
+        defer { releaseOperationSlot() }
+        try Task.checkCancellation()
+
         let feedURL: URL
         if let manifestURLOverride {
             feedURL = manifestURLOverride

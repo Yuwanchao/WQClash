@@ -159,8 +159,12 @@ enum AppSheet: Identifiable {
     @ObservationIgnored var qualityTask: Task<Void, Never>?
     @ObservationIgnored var nextLocationCheck: Date?
     @ObservationIgnored var mediaTask: Task<Void, Never>?
+    @ObservationIgnored var updateStartupTask: Task<Void, Never>?
     @ObservationIgnored var updateLoopTask: Task<Void, Never>?
     @ObservationIgnored var updateCheckTask: Task<Void, Never>?
+    @ObservationIgnored var updateCheckGeneration: UInt64 = 0
+    @ObservationIgnored var activeUpdateCheckGeneration: UInt64?
+    @ObservationIgnored var updateServiceStopped = false
     @ObservationIgnored var generation = 0
     @ObservationIgnored var routeRevision = 0
     @ObservationIgnored let manager: CoreManager
@@ -259,14 +263,22 @@ enum AppSheet: Identifiable {
     func stop() async -> Bool {
         let alreadyRefusedRelease = proxyStatus.interruption == .releaseFailed
         cancelPortWait()
+        updateServiceStopped = true
+        activeUpdateCheckGeneration = nil
+        updateStartupTask?.cancel()
+        updateStartupTask = nil
         updateLoopTask?.cancel()
+        updateLoopTask = nil
         updateCheckTask?.cancel()
+        updateCheckTask = nil
         switching = true
         action?.cancel()
         await action?.value
         switching = true
         if !(await releaseSystemProxy()) && !alreadyRefusedRelease {
             switching = false
+            updateServiceStopped = false
+            rescheduleAutomaticUpdateLoop()
             showWindow()
             return false
         }

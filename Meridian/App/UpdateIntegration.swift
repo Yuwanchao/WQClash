@@ -60,22 +60,34 @@ extension AppStore {
     }
 
     func startUpdateService() {
+        updateServiceStopped = false
+        updateStartupTask?.cancel()
         let isolated = ProcessInfo.processInfo.environment["MERIDIAN_TEST_DIRECTORY"] != nil
-        guard !isolated else { return }
+        guard !isolated else {
+            updateStartupTask = nil
+            return
+        }
         let version = currentAppVersion
         let build = currentAppBuild
         let pubKey = updatePublicKey
-        Task { [weak self] in
+        updateStartupTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.updateStartupTask = nil
+                }
+            }
             if let cached = await self.updater.restoreCachedStage(
                 currentVersion: version,
                 currentBuild: build,
                 publicKeyBase64: pubKey
             ) {
+                guard !Task.isCancelled, !self.updateServiceStopped, !self.installingUpdate else { return }
                 if !self.updateStatus.isBusy {
                     self.updateStatus = .ready(cached)
                 }
             }
+            guard !Task.isCancelled, !self.updateServiceStopped, !self.installingUpdate else { return }
             self.rescheduleAutomaticUpdateLoop()
         }
     }
@@ -83,15 +95,15 @@ extension AppStore {
     func rescheduleAutomaticUpdateLoop() {
         updateLoopTask?.cancel()
         let isolated = ProcessInfo.processInfo.environment["MERIDIAN_TEST_DIRECTORY"] != nil
-        guard automaticUpdates, !isolated else {
+        guard automaticUpdates, !isolated, !updateServiceStopped, !installingUpdate else {
             updateLoopTask = nil
             return
         }
         updateLoopTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(8))
             while !Task.isCancelled {
-                guard let self, self.automaticUpdates else { return }
-                if !self.updateStatus.isBusy && !self.installingUpdate {
+                guard let self, self.automaticUpdates, !self.updateServiceStopped, !self.installingUpdate else { return }
+                if !self.updateStatus.isBusy {
                     await self.performUpdateCheck(manual: false)
                 }
                 try? await Task.sleep(for: .seconds(6 * 3600))
@@ -100,7 +112,7 @@ extension AppStore {
     }
 
     func checkForUpdates(manual: Bool = true) {
-        guard !installingUpdate else { return }
+        guard !installingUpdate, !updateServiceStopped else { return }
         if manual && updateStatus.isBusy {
             toast("正在检查或准备新版本，请稍候…")
             return
@@ -118,6 +130,16 @@ extension AppStore {
     }
 
     private func performUpdateCheck(manual: Bool) async {
+        guard !installingUpdate, !updateServiceStopped else { return }
+        updateCheckGeneration &+= 1
+        let checkToken = updateCheckGeneration
+        activeUpdateCheckGeneration = checkToken
+        defer {
+            if activeUpdateCheckGeneration == checkToken {
+                activeUpdateCheckGeneration = nil
+            }
+        }
+
         let previousReady = updateStatus.stagedUpdate
         if manual {
             skippedUpdateVersion = nil
@@ -141,11 +163,22 @@ extension AppStore {
                 proxyPort: proxyPort
             ) { [weak self] manifest, progress in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.installingUpdate else { return }
+                    guard let self,
+                          !self.installingUpdate,
+                          !self.updateServiceStopped,
+                          self.activeUpdateCheckGeneration == checkToken else { return }
+                    if case .downloading(let activeManifest, let activeProgress, _) = self.updateStatus,
+                       activeManifest == manifest,
+                       progress < activeProgress {
+                        return
+                    }
                     self.updateStatus = .downloading(manifest, progress: progress, manual: manual)
                 }
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled,
+                  !installingUpdate,
+                  !updateServiceStopped,
+                  activeUpdateCheckGeneration == checkToken else { return }
             switch outcome {
             case .upToDate:
                 updateStatus = .upToDate(checkedAt: .now)
@@ -162,12 +195,18 @@ extension AppStore {
                 }
             }
         } catch is CancellationError {
+            guard !installingUpdate,
+                  !updateServiceStopped,
+                  activeUpdateCheckGeneration == checkToken else { return }
             if let previousReady {
                 updateStatus = .ready(previousReady)
             } else {
                 updateStatus = .idle
             }
         } catch {
+            guard !installingUpdate,
+                  !updateServiceStopped,
+                  activeUpdateCheckGeneration == checkToken else { return }
             if let previousReady {
                 updateStatus = .ready(previousReady)
                 if manual {
@@ -196,8 +235,13 @@ extension AppStore {
         showUpdatePopover = false
         showQuick = false
         if sheet != nil { sheet = nil }
+        activeUpdateCheckGeneration = nil
+        updateStartupTask?.cancel()
+        updateStartupTask = nil
         updateLoopTask?.cancel()
+        updateLoopTask = nil
         updateCheckTask?.cancel()
+        updateCheckTask = nil
         updateStatus = .installing(staged.manifest)
         toast("正在校验并准备切换至 v\(staged.manifest.version)…")
 
@@ -211,6 +255,7 @@ extension AppStore {
                 )
             } catch let error as AppUpdateError {
                 updateStatus = .ready(staged)
+                rescheduleAutomaticUpdateLoop()
                 if case .readOnlyInstallLocation(let appURL) = error {
                     NSWorkspace.shared.activateFileViewerSelecting([appURL])
                 }
@@ -218,6 +263,7 @@ extension AppStore {
                 return
             } catch {
                 updateStatus = .ready(staged)
+                rescheduleAutomaticUpdateLoop()
                 issue = AppUpdateError.swapFailed.errorDescription
                 return
             }
@@ -227,6 +273,7 @@ extension AppStore {
                 try? FileManager.default.removeItem(at: prestagedSibling)
                 switching = false
                 updateStatus = .ready(staged)
+                rescheduleAutomaticUpdateLoop()
                 return
             }
 
@@ -241,7 +288,9 @@ extension AppStore {
             } catch {
                 try? FileManager.default.removeItem(at: prestagedSibling)
                 switching = false
+                updateServiceStopped = false
                 updateStatus = .ready(staged)
+                rescheduleAutomaticUpdateLoop()
                 issue = AppUpdateError.swapFailed.errorDescription
             }
         }
