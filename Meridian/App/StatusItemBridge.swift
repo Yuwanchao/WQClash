@@ -47,6 +47,7 @@ import SwiftUI
             Task { @MainActor in self?.updateIndicator(ticket: ticket) }
         }
         indicator.toolTip = label
+        indicator.setAccessibilityLabel(label)
     }
 
     private func statusButton(in view: NSView) -> NSStatusBarButton? {
