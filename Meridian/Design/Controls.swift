@@ -237,7 +237,6 @@ struct FixedMetricSlot: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .monospacedDigit()
             .lineLimit(1)
             .frame(width: width, alignment: alignment)
             .transaction { $0.animation = nil }
