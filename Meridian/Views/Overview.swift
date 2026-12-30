@@ -208,9 +208,20 @@ private struct BoardingPassInspector: View {
             // 1. Header + Outbound Mode Switch
             VStack(spacing: 11) {
                 HStack(spacing: 10) {
-                    MeridianMark()
-                        .frame(width: 28, height: 28)
-                        .onTapGesture { store.openSettings() }
+                    Button {
+                        store.openSettings()
+                    } label: {
+                        MeridianMark()
+                            .frame(width: 28, height: 28)
+                            .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+                    }
+                    .buttonStyle(SoftPress())
+                    .focusEffectDisabled()
+                    .meridianIconButtonAccessibility(
+                        label: "打开 WQClash 设置",
+                        help: "打开设置 ⌘,"
+                    )
+                    .accessibilityIdentifier("overview.brandSettings")
 
                     VStack(alignment: .leading, spacing: 2) {
                         Button {
@@ -512,6 +523,10 @@ private struct BoardingPassCard: View {
         return store.locationFailed ? "纯度待重试" : "出口纯度详情"
     }
 
+    private var purityAccessibilityLabel: String {
+        purityLabel.hasPrefix("出口纯度") ? purityLabel : "出口纯度，\(purityLabel)"
+    }
+
     private var unlockSummary: String {
         let unlocked = [MediaService.claude, .gemini, .chatgpt, .netflix, .youtube]
             .filter { store.media[$0]?.status == .available }
@@ -599,12 +614,12 @@ private struct BoardingPassCard: View {
                         Rectangle().fill(P.coral.opacity(0.36)).frame(height: 1)
                     }
 
+                    let ipText = store.probing && store.quality.ip == nil
+                        ? "检测出口…"
+                        : (store.locationFailed ? "未取得 IP" : store.quality.address(masked: store.ipMasked))
                     Button {
                         store.ipMasked.toggle()
                     } label: {
-                        let ipText = store.probing && store.quality.ip == nil
-                            ? "检测出口…"
-                            : (store.locationFailed ? "未取得 IP" : store.quality.address(masked: store.ipMasked))
                         Text(ipText)
                             .font(.telemetry(10.4, .medium))
                             .foregroundStyle(P.coralInk)
@@ -613,8 +628,12 @@ private struct BoardingPassCard: View {
                     }
                     .buttonStyle(SoftPress())
                     .focusEffectDisabled()
-                    .help(store.ipMasked ? "点击显示完整出口 IP" : "点击打码隐藏出口 IP")
-                    .accessibilityLabel(store.ipMasked ? "显示 IP" : "隐藏 IP")
+                    .meridianCompositeTrigger(
+                        label: "出口 IP",
+                        value: ipText,
+                        hint: store.ipMasked ? "点击显示完整出口 IP" : "点击打码隐藏出口 IP",
+                        help: store.ipMasked ? "点击显示完整出口 IP" : "点击打码隐藏出口 IP"
+                    )
                     .accessibilityIdentifier("ip.mask")
                 }
                 .frame(maxWidth: .infinity)
@@ -716,8 +735,13 @@ private struct BoardingPassCard: View {
                     .buttonStyle(SoftPress())
                     .focusable(false)
                     .focusEffectDisabled()
+                    .meridianCompositeTrigger(
+                        label: purityAccessibilityLabel,
+                        value: showPurityPopover ? "已展开" : "已收起",
+                        hint: showPurityPopover ? "关闭出口纯度与三方定位详情" : "查看 IPPure 与 Net.Coffee 双表盘纯度及三方定位来源",
+                        help: "查看 IPPure + Net.Coffee 双表盘纯度与三方定位来源"
+                    )
                     .accessibilityIdentifier("overview.purityTrigger")
-                    .help("查看 IPPure + Net.Coffee 双表盘纯度与三方定位来源")
 
                     Spacer(minLength: 2)
 
@@ -771,6 +795,7 @@ private struct InspectorCandidateRow: View {
     @State private var hover = false
     @FocusState private var focused: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let dark = scheme == .dark
@@ -866,7 +891,7 @@ private struct InspectorCandidateRow: View {
                 lineWidth: 0.75
             )
         )
-        .animation(.easeOut(duration: 0.14), value: hover)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hover)
         .onHover { enter in
             hover = enter
             if enter { store.hoveredID = node.id }
@@ -886,6 +911,7 @@ struct CandidateLabel: View {
     var inMenu = false
     @State private var hover = false
     @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let pending = store.pendingNodeID == node.id && store.pendingGroup == store.primaryGroup
@@ -936,7 +962,7 @@ struct CandidateLabel: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(pending || focused ? P.sky.opacity(0.45) : .clear, lineWidth: 0.8)
         )
-        .animation(.easeOut(duration: 0.14), value: hover)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hover)
         .contentShape(Rectangle())
         .onHover { enter in
             hover = enter

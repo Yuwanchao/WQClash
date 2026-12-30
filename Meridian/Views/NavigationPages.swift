@@ -273,6 +273,7 @@ struct FilterStyle: ButtonStyle {
             .lineLimit(1).padding(.horizontal, 12).frame(height: 30)
             .background(selected ? P.sky : P.recessed, in: Capsule())
             .contentShape(Capsule()).opacity(configuration.isPressed ? 0.7 : 1)
+            .meridianSelectableFilter(selected: selected)
     }
 }
 
@@ -503,7 +504,9 @@ struct LogsPage: View {
         VStack(spacing:14) {
             HStack(spacing:8) {
                 ForEach(labels,id:\.self) { label in
-                    Button(label) { selection = label }.buttonStyle(FilterStyle(selected: selection == label))
+                    Button(label) { selection = label }
+                        .buttonStyle(FilterStyle(selected: selection == label))
+                        .meridianSelectableFilter(selected: selection == label)
                 }
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(searching ? P.skyInk : P.inkTertiary)
@@ -527,12 +530,20 @@ struct LogsPage: View {
                     pausedSnapshot = follow ? nil : store.telemetry.logs
                 } label: {
                     Image(systemName: follow ? "arrow.down.to.line.circle.fill" : "arrow.down.to.line.circle")
-                }.foregroundStyle(P.skyInk).help(follow ? "暂停滚动以复制查看" : "恢复跟随最新日志")
+                }
+                .foregroundStyle(P.skyInk)
+                .meridianIconButtonAccessibility(
+                    label: follow ? "暂停跟随最新日志" : "恢复跟随最新日志",
+                    help: follow ? "暂停滚动以复制查看" : "恢复跟随最新日志",
+                    value: follow ? "实时流" : "已暂停"
+                )
                 Button {
                     store.telemetry.logs.removeAll()
                     pausedSnapshot = nil
                 } label: { Image(systemName:"trash") }
-                    .padding(.leading,5).foregroundStyle(P.inkSecondary).help("清空显示")
+                    .padding(.leading,5)
+                    .foregroundStyle(P.inkSecondary)
+                    .meridianIconButtonAccessibility(label: "清空日志", help: "清空显示")
             }
             ScrollViewReader { proxy in
                 ScrollView {

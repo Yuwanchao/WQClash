@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 public enum PortTransport: String, Sendable, CaseIterable {
     case tcp = "TCP"
@@ -357,7 +358,8 @@ public enum PortInspector {
         return result
     }
 
-    static func output(_ executable: String, _ arguments: [String], timeout: Double = 2.5) -> String? {
+    static func output(_ executable: String, _ arguments: [String], timeout: Double = 2.5,
+                       readTimeout: Double = 0.5) -> String? {
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath:executable)
@@ -369,15 +371,16 @@ public enum PortInspector {
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
         do { try process.run() } catch { return nil }
-        final class Buffer: @unchecked Sendable { var data = Data() }
-        let buffer = Buffer()
+        let buffer = OSAllocatedUnfairLock(initialState: Data())
         let readDone = DispatchSemaphore(value: 0)
         let handle = pipe.fileHandleForReading
         DispatchQueue.global(qos: .utility).async {
             while true {
                 let chunk = (try? handle.read(upToCount: 65_536)) ?? nil
                 guard let chunk, !chunk.isEmpty else { break }
-                if buffer.data.count < 8 * 1024 * 1024 { buffer.data.append(chunk) }
+                buffer.withLock { data in
+                    if data.count < 8 * 1024 * 1024 { data.append(chunk) }
+                }
             }
             readDone.signal()
         }
@@ -390,8 +393,12 @@ public enum PortInspector {
             _ = readDone.wait(timeout: .now() + 0.2)
             return nil
         }
-        _ = readDone.wait(timeout: .now() + 0.5)
+        guard readDone.wait(timeout: .now() + readTimeout) == .success else {
+            try? handle.close()
+            _ = readDone.wait(timeout: .now() + 0.2)
+            return nil
+        }
         guard process.terminationStatus == 0 else { return nil }
-        return String(decoding: buffer.data, as: UTF8.self)
+        return buffer.withLock { String(decoding: $0, as: UTF8.self) }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SystemConfiguration
 
 /// Only these nine fields belong to Meridian. Never persist the complete
@@ -189,15 +190,16 @@ enum NetworkPreferences {
         let finished = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in finished.signal() }
         do { try process.run() } catch { throw MeridianError.proxyPermission }
-        final class Collected: @unchecked Sendable { var data = Data() }
-        let collected = Collected()
+        let collected = OSAllocatedUnfairLock(initialState: Data())
         let readDone = DispatchSemaphore(value: 0)
         let handle = output.fileHandleForReading
         DispatchQueue.global(qos: .utility).async {
             while true {
                 let chunk = (try? handle.read(upToCount: 16_384)) ?? nil
                 guard let chunk, !chunk.isEmpty else { break }
-                if collected.data.count < 262_144 { collected.data.append(chunk) }
+                collected.withLock { data in
+                    if data.count < 262_144 { data.append(chunk) }
+                }
             }
             readDone.signal()
         }
@@ -210,8 +212,12 @@ enum NetworkPreferences {
             _ = readDone.wait(timeout: .now() + 0.2)
             throw MeridianError.proxyWrite
         }
-        guard readDone.wait(timeout: .now() + 0.3) == .success else { throw MeridianError.proxyWrite }
-        let response = String(decoding: collected.data, as: UTF8.self)
+        guard readDone.wait(timeout: .now() + 0.3) == .success else {
+            try? handle.close()
+            _ = readDone.wait(timeout: .now() + 0.2)
+            throw MeridianError.proxyWrite
+        }
+        let response = collected.withLock { String(decoding: $0, as: UTF8.self) }
         guard process.terminationStatus == 0, !response.contains("** Error"),
               !response.localizedCaseInsensitiveContains("administrator privileges") else {
             throw MeridianError.proxyPermission

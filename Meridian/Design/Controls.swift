@@ -109,6 +109,7 @@ struct ToggleCapsule: View {
     let enabled: Bool
     var title: String = "代理"
     var action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -124,7 +125,7 @@ struct ToggleCapsule: View {
                         Circle().fill(.white).frame(width: 14, height: 14)
                             .shadow(color: .black.opacity(0.20), radius: 1.5, y: 1).padding(2)
                     }
-                    .animation(.spring(response: 0.25, dampingFraction: 0.82), value: enabled)
+                    .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.82), value: enabled)
             }
             .padding(.leading, title.isEmpty ? 0 : 11).padding(.trailing, title.isEmpty ? 0 : 6)
             .frame(height: title.isEmpty ? 20 : 30)

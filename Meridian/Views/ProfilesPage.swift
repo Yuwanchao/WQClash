@@ -493,6 +493,7 @@ private struct AddProfileTile: View {
     let action: () -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let dark = scheme == .dark
@@ -537,7 +538,7 @@ private struct AddProfileTile: View {
             )
             .allowsHitTesting(false)
         )
-        .animation(.easeOut(duration: 0.15), value: hovering)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering)
         .onHover { hovering = $0 }
     }
 }

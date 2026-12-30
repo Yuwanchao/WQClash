@@ -334,6 +334,24 @@ struct JewelTelemetryCapsule: View {
         let pillWidth: CGFloat = compact ? 98 : 102
         let slotsWidth: CGFloat = compact ? 202 : 318
         let recentWave = Array(store.telemetry.history.points.suffix(32))
+        let slots = (links.isEmpty && slotNames.isEmpty) ? [] : fixedSlots
+        let telemetryAccessibilityLabel: String = {
+            var parts = ["实时速率，下载 \(down.0) \(downUnit)，上传 \(upText)"]
+            if !store.proxyEnabled {
+                parts.append("代理已暂停")
+            } else if links.isEmpty && slotNames.isEmpty {
+                parts.append("本次累计 \(UnitText.volume(store.telemetry.bytes))")
+            } else {
+                let activeApps = slots
+                    .filter { !$0.placeholder }
+                    .map { "\($0.name) \($0.metric)" }
+                if !activeApps.isEmpty {
+                    parts.append("主要应用：\(activeApps.joined(separator: "，"))")
+                }
+                parts.append("\(links.count) 条活跃连接")
+            }
+            return parts.joined(separator: "，")
+        }()
 
         Button {
             expanded.toggle()
@@ -408,7 +426,7 @@ struct JewelTelemetryCapsule: View {
                         )
                     } else {
                         HStack(spacing: 6) {
-                            ForEach(fixedSlots) { slot in
+                            ForEach(slots) { slot in
                                 HStack(spacing: 5) {
                                     Circle()
                                         .fill(slot.placeholder ? P.inkTertiary.opacity(0.32) : slot.tone.base)
@@ -481,8 +499,13 @@ struct JewelTelemetryCapsule: View {
         .onChange(of: store.activeID) { _, _ in refreshSlots(force: true) }
         .onChange(of: store.proxyEnabled) { _, _ in refreshSlots(force: true) }
         .onChange(of: store.telemetry.history.points.last?.time) { _, _ in refreshSlots(force: false) }
+        .meridianCompositeTrigger(
+            label: telemetryAccessibilityLabel,
+            value: expanded ? "详情已展开" : "详情已收起",
+            hint: expanded ? "点击收起吞吐波形与活跃域名流向" : "点击展开 10m/30m/1h 吞吐波形与活跃域名流向",
+            help: "点击展开 10m/30m/1h 吞吐波形与活跃域名流向"
+        )
         .accessibilityIdentifier("overview.telemetryCapsule")
-        .help("点击展开 10m/30m/1h 吞吐波形与活跃域名流向")
         .popover(isPresented: $expanded, arrowEdge: .top) {
             TelemetryDetailPopover(store: store) {
                 expanded = false

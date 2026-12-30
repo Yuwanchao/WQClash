@@ -111,6 +111,8 @@ jobs:
             gh release upload "${RELEASE_TAG}" WQClash-macOS.zip appcast.json --clobber
           else
             gh release create "${RELEASE_TAG}" WQClash-macOS.zip appcast.json \
+              --target "$(git rev-parse HEAD)" \
               --title "WQClash ${RELEASE_VERSION}" \
-              --notes-file work/release-notes.md
+              --notes-file work/release-notes.md \
+              --latest
           fi

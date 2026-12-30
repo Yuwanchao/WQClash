@@ -270,4 +270,38 @@ struct PortInspectorTests {
         try await waitForExit(child)
         #expect(PortInspector.output("/bin/sh",["-c",checks]) == nil)
     }
+
+    @Test func outputClosesPipeAndReturnsNilOnReadTimeout() {
+        let started = ContinuousClock.now
+        let result = PortInspector.output(
+            "/bin/sh",
+            ["-c", "printf 'partial'; /bin/sleep 5 & exit 0"],
+            timeout: 1.0,
+            readTimeout: 0.15
+        )
+        #expect(result == nil)
+        #expect(ContinuousClock.now - started < .seconds(2))
+    }
+
+    @Test func outputCollectsMultiChunkStdoutConcurrentlyWithoutDataLoss() async {
+        let script = "i=0; while [ $i -lt 500 ]; do printf '%0200d\\n' \"$i\"; i=$((i+1)); done"
+        let expected = (0..<500).map { index in
+            let digits = String(index)
+            return String(repeating: "0", count: max(0, 200 - digits.count)) + digits + "\n"
+        }.joined()
+        let results = await withTaskGroup(of: String?.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    PortInspector.output("/bin/sh", ["-c", script], timeout: 5.0)
+                }
+            }
+            var collected: [String?] = []
+            for await item in group { collected.append(item) }
+            return collected
+        }
+        #expect(results.count == 4)
+        for item in results {
+            #expect(item == expected)
+        }
+    }
 }
