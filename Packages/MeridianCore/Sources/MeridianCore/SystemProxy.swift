@@ -74,6 +74,18 @@ struct ProxyEnvironment: Sendable {
 /// Only an explicit activation creates a lease. An optional one-shot repair
 /// can reuse that exact lease and never captures a new service or baseline.
 public actor SystemProxy {
+    private static let networkQueue = DispatchQueue(label: "local.meridian.system-proxy", qos: .userInitiated)
+
+    private enum EnableEditResult: Sendable {
+        case succeeded(original: ProxyLease, saved: ProxyLease)
+        case failed(error: any Error, original: ProxyLease?, saved: ProxyLease?)
+    }
+
+    private enum RepairEditResult: Sendable {
+        case succeeded
+        case failed(error: any Error, started: Bool)
+    }
+
     private let directory: URL
     private let environment: ProxyEnvironment
     private var lease: ProxyLease?
@@ -85,6 +97,8 @@ public actor SystemProxy {
     private var recovered = false
     private var deferred: [UUID: String] = [:]
     private var deferredFailure: String?
+    private var editing = false
+    private var editWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(root: URL) {
         self.init(root: root, environment: ProxyEnvironment())
@@ -95,15 +109,57 @@ public actor SystemProxy {
         self.environment = environment
     }
 
+    private static func runBlocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            networkQueue.async {
+                continuation.resume(with: Result { try work() })
+            }
+        }
+    }
+
+    private static func runBlockingValue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            networkQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    private func beginEdit() async {
+        while editing {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                editWaiters.append(continuation)
+            }
+        }
+        editing = true
+    }
+
+    private func endEdit() {
+        editing = false
+        if !editWaiters.isEmpty {
+            editWaiters.removeFirst().resume()
+        }
+    }
+
     public func status() -> SystemProxyStatus {
         SystemProxyStatus(lease: lease, service: environment.primary(),
                           settings: environment.applied() ?? [:], interruption: interruption,
                           autoRecovered: recovered, hasDeferredRestore: !deferred.isEmpty)
     }
 
-    public func recover() throws {
+    public func recover() async throws {
+        await beginEdit()
+        defer { endEdit() }
+        try await recoverUnlocked()
+    }
+
+    private func recoverUnlocked() async throws {
+        let directory = self.directory
+        let environment = self.environment
         do {
-            deferred = try Self.recover(in: directory, matching: nil, environment: environment)
+            deferred = try await Self.runBlocking {
+                try Self.recover(in: directory, matching: nil, environment: environment)
+            }
             deferredFailure = nil
             if lease == nil && interruption == .releaseFailed { interruption = nil }
         }
@@ -155,20 +211,29 @@ public actor SystemProxy {
 
     /// Retry only on return to the specific service. Never use its display name
     /// as a substitute for identity, and never poll a refused write repeatedly.
-    private func resumeDeferredRestore() {
+    private func resumeDeferredRestore() async {
+        guard !editing, !deferred.isEmpty else { return }
+        await beginEdit()
+        defer { endEdit() }
         guard !deferred.isEmpty else { return }
         guard let service = environment.primary(), service != lease?.service,
               deferred.values.contains(service) else { deferredFailure = nil; return }
         guard deferredFailure != service else { return }
+        let environment = self.environment
+        let directory = self.directory
         do {
             let lock = try control ?? RuntimeLock(directory)
-            try withExtendedLifetime(lock) {
-                for (id, target) in deferred where target == service {
-                    let file = ProxyRecovery.parked(id, in: directory)
-                    if !FileManager.default.fileExists(atPath: file.path) { deferred[id] = nil; continue }
-                    let saved = try ProxyRecovery.read(file)
-                    guard saved.service == service else { throw MeridianError.proxyRestore }
-                    if try ProxyRecovery.restore(saved, file: file, environment: environment) { deferred[id] = nil }
+            defer { withExtendedLifetime(lock) {} }
+            let matchingIDs = deferred.compactMap { $0.value == service ? $0.key : nil }
+            for id in matchingIDs {
+                let file = ProxyRecovery.parked(id, in: directory)
+                if !FileManager.default.fileExists(atPath: file.path) { deferred[id] = nil; continue }
+                let saved = try ProxyRecovery.read(file)
+                guard saved.service == service else { throw MeridianError.proxyRestore }
+                if try await Self.runBlocking({
+                    try ProxyRecovery.restore(saved, file: file, environment: environment)
+                }) {
+                    deferred[id] = nil
                 }
             }
             if lease == nil && interruption == .releaseFailed { interruption = nil }
@@ -209,6 +274,15 @@ public actor SystemProxy {
         }
     }
 
+    private func releaseForHandover(_ previousLease: ProxyLease, targetService: String) async throws {
+        await beginEdit()
+        defer { endEdit() }
+        guard lease?.id == previousLease.id, environment.primary() == targetService else {
+            throw MeridianError.proxyConflict
+        }
+        try await releaseUnlocked(previousLease)
+    }
+
     func handover(port: UInt16,
                   probe: @Sendable () async throws -> Void) async throws -> SystemProxyStatus {
         guard let previousLease = lease, LocalEndpoint.allowed(port) else {
@@ -235,11 +309,77 @@ public actor SystemProxy {
         }
         try await probe()
         try Task.checkCancellation()
-        guard lease?.id == previousLease.id, environment.primary() == targetService else {
+        try await releaseForHandover(previousLease, targetService: targetService)
+        return try await enable(port: port, adoptingLocal: adopting) {}
+    }
+
+    private func installLease(service: String, port: UInt16,
+                              adoptingLocal: Bool) async throws -> (UUID, ProxyLease) {
+        await beginEdit()
+        defer { endEdit() }
+        guard lease == nil, environment.primary() == service else {
             throw MeridianError.proxyConflict
         }
-        try release(previousLease)
-        return try await enable(port: port, adoptingLocal: adopting) {}
+        try PrivateFiles.directory(directory)
+        try await recoverUnlocked()
+        guard lease == nil, environment.primary() == service else {
+            throw MeridianError.proxyConflict
+        }
+        let id = UUID()
+        let file = directory.appendingPathComponent("previous.json")
+        control = try RuntimeLock(directory)
+        var rollback: ProxyLease?
+        do {
+            guard !FileManager.default.fileExists(atPath: file.path) else { throw MeridianError.proxyRestore }
+            let watch = try environment.watch(id)
+            observer = watch
+            let environment = self.environment
+            let result = await Self.runBlockingValue { () -> EnableEditResult in
+                var created: (original: ProxyLease, saved: ProxyLease)?
+                do {
+                    try environment.edit(service, false) { values in
+                        guard environment.primary() == service else { throw MeridianError.proxyConflict }
+                        if adoptingLocal {
+                            guard let applied = environment.applied(), ProxyLease.canAdopt(applied, port: port),
+                                  ProxyLease.protocols.allSatisfy({
+                                      (ProxyLease.endpoint($0, in: applied).enabled == 1) ==
+                                      (ProxyLease.endpoint($0, in: values).enabled == 1)
+                                  }) else { throw MeridianError.proxyConflict }
+                        }
+                        let original = try ProxyLease(id: id, service: service, values: values,
+                                                      port: port, adoptingLocal: adoptingLocal)
+                        let saved = original.onShutdown
+                        guard watch.running() else { throw MeridianError.missingHelper }
+                        try PrivateFiles.write(JSONEncoder().encode(saved), to: file)
+                        created = (original, saved)
+                        return saved.installing(in: values)
+                    }
+                    guard let created else {
+                        return .failed(error: MeridianError.proxyWrite, original: nil, saved: nil)
+                    }
+                    return .succeeded(original: created.original, saved: created.saved)
+                } catch {
+                    return .failed(error: error, original: created?.original, saved: created?.saved)
+                }
+            }
+            switch result {
+            case let .succeeded(original, saved):
+                lease = saved
+                interruption = nil
+                return (id, original)
+            case let .failed(error, original, saved):
+                if let original, let saved {
+                    rollback = original
+                    lease = saved
+                    interruption = nil
+                }
+                throw error
+            }
+        } catch {
+            if lease?.id == id, let rollback { try await releaseUnlocked(rollback) }
+            else if lease == nil { disarm() }
+            throw error
+        }
     }
 
     func enable(port: UInt16, adoptingLocal: Bool = false,
@@ -248,56 +388,34 @@ public actor SystemProxy {
         guard let service = environment.primary() else { throw MeridianError.proxyConflict }
         try await probe()
         try Task.checkCancellation()
-        guard lease == nil, environment.primary() == service else {
-            throw MeridianError.proxyConflict
-        }
-        try PrivateFiles.directory(directory)
-        try recover()
-        let id = UUID()
-        let file = directory.appendingPathComponent("previous.json")
-        control = try RuntimeLock(directory)
-        var rollback: ProxyLease?
+        let (id, rollback) = try await installLease(service: service, port: port, adoptingLocal: adoptingLocal)
         do {
-            guard !FileManager.default.fileExists(atPath: file.path) else { throw MeridianError.proxyRestore }
-            observer = try environment.watch(id)
-            try environment.edit(service, false) { values in
-                guard environment.primary() == service else { throw MeridianError.proxyConflict }
-                if adoptingLocal {
-                    guard let applied = environment.applied(), ProxyLease.canAdopt(applied, port: port),
-                          ProxyLease.protocols.allSatisfy({
-                              (ProxyLease.endpoint($0, in: applied).enabled == 1) ==
-                              (ProxyLease.endpoint($0, in: values).enabled == 1)
-                          }) else { throw MeridianError.proxyConflict }
-                }
-                let original = try ProxyLease(id: id, service: service, values: values,
-                                              port: port, adoptingLocal: adoptingLocal)
-                let saved = original.onShutdown
-                guard observer?.running() == true else { throw MeridianError.missingHelper }
-                try PrivateFiles.write(JSONEncoder().encode(saved), to: file)
-                rollback = original
-                lease = saved
-                interruption = nil
-                return saved.installing(in: values)
-            }
             return try await verify(id)
         } catch {
-            if lease?.id == id, let rollback { try release(rollback) }
-            else if lease == nil { disarm() }
+            await beginEdit()
+            defer { endEdit() }
+            if lease?.id == id { try await releaseUnlocked(rollback) }
             throw error
         }
     }
 
     /// Release any fields still owned by this session. Keep the journal,
     /// the helper and the running core if a settings write was refused.
-    public func disable() throws {
+    public func disable() async throws {
+        await beginEdit()
+        defer { endEdit() }
         guard let lease else { interruption = nil; return }
-        try release(lease)
+        try await releaseUnlocked(lease)
     }
 
-    private func release(_ lease: ProxyLease) throws {
+    private func releaseUnlocked(_ lease: ProxyLease) async throws {
+        let file = directory.appendingPathComponent("previous.json")
+        let environment = self.environment
         do {
-            let file = directory.appendingPathComponent("previous.json")
-            if try !ProxyRecovery.restore(lease, file: file, environment: environment) {
+            let restored = try await Self.runBlocking {
+                try ProxyRecovery.restore(lease, file: file, environment: environment)
+            }
+            if !restored {
                 deferred[lease.id] = lease.service
             }
             disarm()
@@ -336,24 +454,25 @@ public actor SystemProxy {
         return status()
     }
 
-    private func finish(_ reason: ProxyInterruption) -> SystemProxyStatus {
+    private func finish(_ reason: ProxyInterruption) async -> SystemProxyStatus {
         do {
-            try disable()
+            try await disable()
             interruption = reason
         } catch { interruption = .releaseFailed }
         return status()
     }
 
     func observe(probe: (@Sendable () async throws -> Void)? = nil) async -> SystemProxyStatus {
-        if !Task.isCancelled, repairID == nil { resumeDeferredRestore() }
-        guard let saved = lease, repairID == nil, !Task.isCancelled else { return status() }
+        guard !editing else { return status() }
+        if !Task.isCancelled, repairID == nil { await resumeDeferredRestore() }
+        guard !editing, let saved = lease, repairID == nil, !Task.isCancelled else { return status() }
         // A refused restore must not prompt or rewrite settings on every poll.
         // Leave its journal and helper intact for the user's next explicit retry.
         guard interruption != .releaseFailed else { return status() }
         if observer?.running() != true {
             observer?.close()
             observer = try? environment.watch(saved.id)
-            guard observer?.running() == true else { return finish(.watchdogFailed) }
+            guard observer?.running() == true else { return await finish(.watchdogFailed) }
         }
         guard let service = environment.primary() else { return wait(.noNetwork) }
         guard service == saved.service else { return wait(.differentNetwork) }
@@ -376,31 +495,71 @@ public actor SystemProxy {
         if let probe, monitor.beginRecovery(change, lease: saved) {
             return await repair(saved, change: change, probe: probe)
         }
-        return relinquish(saved, change: change)
+        return await relinquish(saved, change: change)
     }
 
     /// Re-read at the actual write boundary. A service switch, another client
     /// or a newly valid dynamic store cancels the pending decision.
-    private func matches(_ change: ProxyChange, saved: ProxyLease, values: [String: Any]) -> Bool {
-        guard lease?.id == saved.id, environment.primary() == saved.service,
+    private static func matches(_ change: ProxyChange, saved: ProxyLease, values: [String: Any],
+                                environment: ProxyEnvironment) -> Bool {
+        guard environment.primary() == saved.service,
               let applied = environment.applied() else { return false }
         return ProxySnapshot(values) == change.stored && ProxySnapshot(applied) == change.applied
     }
 
     private func relinquish(_ saved: ProxyLease, change: ProxyChange,
-                            reason: ProxyInterruption? = nil) -> SystemProxyStatus {
+                            reason: ProxyInterruption? = nil) async -> SystemProxyStatus {
+        await beginEdit()
+        defer { endEdit() }
+        guard lease?.id == saved.id else { return status() }
+        let environment = self.environment
+        let directory = self.directory
         do {
-            try environment.edit(saved.service, true) { values in
-                guard matches(change, saved: saved, values: values) else { throw CancellationError() }
-                return saved.restoring(in: values)
+            try await Self.runBlocking {
+                try environment.edit(saved.service, true) { values in
+                    guard Self.matches(change, saved: saved, values: values, environment: environment) else {
+                        throw CancellationError()
+                    }
+                    return saved.restoring(in: values)
+                }
+                try FileManager.default.removeItem(at: directory.appendingPathComponent("previous.json"))
             }
-            try FileManager.default.removeItem(at: directory.appendingPathComponent("previous.json"))
+            guard lease?.id == saved.id else { return status() }
             disarm()
             interruption = reason ?? change.reason
-        } catch is CancellationError { return wait(.unavailable) }
-        catch ProxyLocationError.inactive { return wait(.differentNetwork) }
-        catch { interruption = .releaseFailed }
+        } catch is CancellationError {
+            guard lease?.id == saved.id else { return status() }
+            return wait(.unavailable)
+        } catch ProxyLocationError.inactive {
+            guard lease?.id == saved.id else { return status() }
+            return wait(.differentNetwork)
+        } catch {
+            guard lease?.id == saved.id else { return status() }
+            interruption = .releaseFailed
+        }
         return status()
+    }
+
+    private func applyRepair(_ saved: ProxyLease, change: ProxyChange) async -> RepairEditResult? {
+        await beginEdit()
+        defer { endEdit() }
+        guard lease?.id == saved.id else { return nil }
+        let watch = observer
+        let environment = self.environment
+        return await Self.runBlockingValue { () -> RepairEditResult in
+            var started = false
+            do {
+                try environment.edit(saved.service, false) { values in
+                    guard Self.matches(change, saved: saved, values: values, environment: environment),
+                          watch?.running() == true else { throw CancellationError() }
+                    started = true
+                    return saved.installing(in: values)
+                }
+                return .succeeded
+            } catch {
+                return .failed(error: error, started: started)
+            }
+        }
     }
 
     private func repair(_ saved: ProxyLease, change: ProxyChange,
@@ -411,22 +570,25 @@ public actor SystemProxy {
         do {
             try await probe()
             try Task.checkCancellation()
-            guard lease?.id == saved.id else { return status() }
-            try environment.edit(saved.service, false) { values in
-                guard matches(change, saved: saved, values: values),
-                      observer?.running() == true, !Task.isCancelled else { throw CancellationError() }
+            guard let outcome = await applyRepair(saved, change: change) else { return status() }
+            switch outcome {
+            case .succeeded:
                 writing = true
-                return saved.installing(in: values)
+            case let .failed(error, started):
+                writing = started
+                throw error
             }
+            guard lease?.id == saved.id else { return status() }
             _ = try await verify(saved.id)
+            guard lease?.id == saved.id else { return status() }
             recovered = true
             return status()
         } catch {
             // A manual stop or new lease during the asynchronous probe wins.
             guard lease?.id == saved.id else { return status() }
-            if writing { return finish(.recoveryFailed) }
+            if writing { return await finish(.recoveryFailed) }
             if error is CancellationError { return wait(.unavailable) }
-            return relinquish(saved, change: change, reason: .recoveryFailed)
+            return await relinquish(saved, change: change, reason: .recoveryFailed)
         }
     }
 }

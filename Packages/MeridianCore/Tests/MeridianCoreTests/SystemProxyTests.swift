@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import MeridianCore
 
@@ -146,5 +147,94 @@ struct SystemProxyTests {
         let old = try JSONDecoder().decode(ProxyLease.self, from: JSONSerialization.data(withJSONObject: legacy))
         #expect(old.port == 7907)
         #expect((old.restoring(in: installed) as NSDictionary).isEqual(to: installed))
+    }
+
+    @Test func blockingEditOffloadsFromActorAndSerializesConcurrentDisable() async throws {
+        struct MockState: Sendable {
+            var port = 0
+            var editCount = 0
+            var running = false
+            var blockNextInstall = true
+
+            var settings: [String: Any] {
+                var values: [String: Any] = ["ExceptionsList": ["*.local"], "ProxyAutoConfigEnable": 0]
+                for name in ProxyLease.protocols {
+                    values[name + "Enable"] = port == 0 ? 0 : 1
+                    values[name + "Proxy"] = port == 0 ? "" : "127.0.0.1"
+                    values[name + "Port"] = port
+                }
+                return values
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let state = OSAllocatedUnfairLock(initialState: MockState())
+        let editStarted = DispatchSemaphore(value: 0)
+        let allowEditFinish = DispatchSemaphore(value: 0)
+
+        let io = ProxyEnvironment(
+            primary: { "wifi" },
+            applied: { state.withLock { $0.settings } },
+            configured: { id in id == "wifi" ? state.withLock { $0.settings } : nil },
+            edit: { id, restoring, change in
+                guard id == "wifi" else { throw MeridianError.proxyWrite }
+                let shouldBlock = state.withLock { current -> Bool in
+                    guard !restoring, current.blockNextInstall else { return false }
+                    current.blockNextInstall = false
+                    return true
+                }
+                if shouldBlock {
+                    editStarted.signal()
+                    if allowEditFinish.wait(timeout: .now() + 5) == .timedOut {
+                        throw MeridianError.timedOut
+                    }
+                }
+                let before = state.withLock { $0.settings }
+                let next = try change(before)
+                let enabled = (next["HTTPEnable"] as? Int) == 1
+                let nextPort = enabled ? (next["HTTPPort"] as? Int ?? 0) : 0
+                state.withLock { current in
+                    current.port = nextPort
+                    current.editCount += 1
+                }
+            },
+            watch: { _ in
+                state.withLock { $0.running = true }
+                return ProxyWatch(
+                    running: { state.withLock { $0.running } },
+                    close: { state.withLock { $0.running = false } }
+                )
+            }
+        )
+
+        let proxy = SystemProxy(root: root, environment: io)
+        let enableTask = Task { try await proxy.enable(port: 7897) {} }
+
+        let reachedEdit = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: editStarted.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        #expect(reachedEdit)
+
+        let duringStatus = await proxy.status()
+        #expect(!duringStatus.managed && !duringStatus.connected)
+        let duringObserve = await proxy.observe()
+        #expect(!duringObserve.managed && !duringObserve.connected)
+
+        let disableTask = Task { try await proxy.disable() }
+        try await Task.sleep(for: .milliseconds(50))
+        allowEditFinish.signal()
+
+        try await disableTask.value
+        _ = try? await enableTask.value
+
+        let finalStatus = await proxy.status()
+        #expect(!finalStatus.managed && !finalStatus.connected)
+        let snapshot = state.withLock { $0 }
+        #expect(snapshot.port == 0 && snapshot.editCount == 2 && !snapshot.running)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("SystemProxy/previous.json").path))
     }
 }
