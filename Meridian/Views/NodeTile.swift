@@ -59,6 +59,7 @@ struct LatencyButton: View {
         .onHover { hovering = $0 }
         .accessibilityLabel("\(node.displayTitle)，\(testing ? "正在测速" : node.latencyLabel)，单独测速")
         .accessibilityIdentifier("ping." + node.id).help("只测这条线路的延迟")
+        .fixedMetricSlot(width: compact ? TelemetryLayout.compactLatencyPillWidth : TelemetryLayout.latencyPillWidth)
     }
 }
 
@@ -106,7 +107,8 @@ struct NodeTile: View {
                         multiplierPill(badge)
                     }
                     favorite
-                    LatencyButton(store: store, node: node).frame(width: 78, alignment: .trailing)
+                    LatencyButton(store: store, node: node)
+                        .fixedMetricSlot(width: TelemetryLayout.latencyPillWidth)
                 }.padding(.trailing, 12)
             } else {
                 VStack(alignment: .trailing, spacing: 0) {
@@ -117,6 +119,7 @@ struct NodeTile: View {
                             multiplierPill(badge)
                         }
                         LatencyButton(store: store, node: node)
+                            .fixedMetricSlot(width: TelemetryLayout.latencyPillWidth)
                     }
                 }.frame(height: 74).padding(.trailing, 14)
             }

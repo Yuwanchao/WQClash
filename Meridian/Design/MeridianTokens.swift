@@ -135,6 +135,17 @@ extension Font {
     }
 }
 
+enum TelemetryLayout {
+    static let chartAxisGutter: CGFloat = 50
+    static let slotHysteresisInterval: TimeInterval = 4.5
+    static let latencyPillWidth: CGFloat = 78
+    static let compactLatencyPillWidth: CGFloat = 70
+    static let boardingPassLatencyWidth: CGFloat = 70
+    static let flowSpeedColumnWidth: CGFloat = 80
+    static let connectionCounterWidth: CGFloat = 132
+    static let connectionActionWidth: CGFloat = 120
+}
+
 enum Theme: String, CaseIterable, Identifiable {
     case daylight, midnight, system
     var id: Self { self }

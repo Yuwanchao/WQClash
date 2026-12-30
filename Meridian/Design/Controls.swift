@@ -231,6 +231,25 @@ struct Hairline: View {
     var body: some View { Rectangle().fill(P.hairline).frame(height: 0.7) }
 }
 
+struct FixedMetricSlot: ViewModifier {
+    let width: CGFloat
+    var alignment: Alignment = .trailing
+
+    func body(content: Content) -> some View {
+        content
+            .monospacedDigit()
+            .lineLimit(1)
+            .frame(width: width, alignment: alignment)
+            .transaction { $0.animation = nil }
+    }
+}
+
+extension View {
+    func fixedMetricSlot(width: CGFloat, alignment: Alignment = .trailing) -> some View {
+        modifier(FixedMetricSlot(width: width, alignment: alignment))
+    }
+}
+
 struct Tag: View {
     let title: String
     let tone: Tone

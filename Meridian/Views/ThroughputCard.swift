@@ -130,8 +130,7 @@ private struct TrafficGraph: View {
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
-            let axisDigits = max(scaleLabel(ceiling).count,scaleLabel(ceiling/2).count)
-            let margin: CGFloat = max(29,CGFloat(axisDigits)*6.7+8)
+            let margin = TelemetryLayout.chartAxisGutter
             let right: CGFloat = 8
             let plotWidth = max(1, size.width - margin - right)
             let end = points.last?.time ?? Date()

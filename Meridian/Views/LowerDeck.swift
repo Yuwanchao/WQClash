@@ -262,11 +262,7 @@ struct JewelTelemetryCapsule: View {
 
         let now = Date.now
         let elapsed = now.timeIntervalSince(lastSlotRefresh)
-        let topChallenger = ranked.first { !slotNames.contains($0.name) }
-        let hasHighBurst = (topChallenger?.speed ?? 0) >= 256 * 1024
-        let hasMissing = slotNames.contains { byApp[$0] == nil }
-
-        let minInterval: TimeInterval = hasHighBurst ? 1.8 : (hasMissing ? 2.4 : 4.5)
+        let minInterval = TelemetryLayout.slotHysteresisInterval
         guard elapsed >= minInterval else { return }
 
         // Keep existing survivors in their exact relative slot positions so pills never play musical chairs.
@@ -719,7 +715,7 @@ struct FlowCard: View {
                                     Text(flow.speed < 32 && flow.totalBytes > 0 ? UnitText.volume(flow.totalBytes) : UnitText.compact(flow.speed))
                                         .font(.telemetry(11.6, flow.speed < 32 ? .medium : .semibold))
                                         .foregroundStyle(flow.speed < 1024 ? P.inkSecondary : P.inkPrimary)
-                                        .fixedSize()
+                                        .lineLimit(1)
                                     Capsule()
                                         .fill(P.recessed)
                                         .frame(width: 44, height: 2.6)
@@ -729,6 +725,7 @@ struct FlowCard: View {
                                                 .frame(width: 44 * (flow.speed >= 32 ? ratio : 0.14))
                                         }
                                 }
+                                .fixedMetricSlot(width: TelemetryLayout.flowSpeedColumnWidth)
                             }
                             .lineLimit(1)
                             .padding(.horizontal, 6)
