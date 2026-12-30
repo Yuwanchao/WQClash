@@ -7,7 +7,16 @@ let package = Package(
     products: [.library(name: "MeridianCore", targets: ["MeridianCore"])],
     dependencies: [.package(path: "../Yams")],
     targets: [
-        .target(name: "MeridianCore", dependencies: ["Yams"]),
-        .testTarget(name: "MeridianCoreTests", dependencies: ["MeridianCore"])
-    ]
+        .target(
+            name: "MeridianCore",
+            dependencies: ["Yams"],
+            swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]
+        ),
+        .testTarget(
+            name: "MeridianCoreTests",
+            dependencies: ["MeridianCore"],
+            swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]
+        )
+    ],
+    swiftLanguageModes: [.v6]
 )
