@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
+    <key>WQClashUpdateRepository</key>
+    <string>Yuwanchao/WQClash</string>
+    <key>WQClashUpdatePublicKey</key>
+    <string>udBmFkX6eM9DHqqT+C8coq7eeszFlaMVMU5LhdzJXTc=</string>
+</dict>
+</plist>

@@ -1,0 +1,42 @@
+name: macOS arm64 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-arm64:
+    name: Apple Silicon (arm64) Tests & Build
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using Xcode: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE"
+          xcodebuild -version
+
+      - name: Cache pinned Mihomo arm64 runtime & Swift build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            Vendor
+            Meridian/Resources/Mihomo
+            work/swift-cache
+          key: wqclash-arm64-deps-v1.19.31-${{ hashFiles('Scripts/prepare-core.sh', 'Packages/MeridianCore/Package.swift') }}
+          restore-keys: |
+            wqclash-arm64-deps-v1.19.31-
+
+      - name: Run MeridianCore arm64 unit tests
+        run: ./Scripts/test.sh arm64
+
+      - name: Build & verify signed arm64 app bundle
+        run: ./Scripts/build.sh Debug

@@ -1,0 +1,116 @@
+name: Release WQClash
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "发布版本号（如 1.6.3；留空则使用 Build.xcconfig 当前版本）"
+        required: false
+        type: string
+      notes:
+        description: "客户端更新提示说明（留空则根据最近提交自动生成）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-arm64:
+    name: Build, Sign & Publish arm64 Release
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select newest Xcode
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using Xcode: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE"
+          xcodebuild -version
+
+      - name: Bump version if triggered via workflow_dispatch
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            CLEAN_VER="${INPUT_VERSION#v}"
+            CUR_BUILD=$(awk -F'=' '/^CURRENT_PROJECT_VERSION/ {gsub(/[[:space:]]/, "", $2); print $2}' Build.xcconfig)
+            NEXT_BUILD=$((CUR_BUILD + 1))
+            sed -i '' "s/^MARKETING_VERSION = .*/MARKETING_VERSION = ${CLEAN_VER}/" Build.xcconfig
+            sed -i '' "s/^CURRENT_PROJECT_VERSION = .*/CURRENT_PROJECT_VERSION = ${NEXT_BUILD}/" Build.xcconfig
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            if ! git diff --quiet Build.xcconfig; then
+              git add Build.xcconfig
+              git commit -m "chore(release): v${CLEAN_VER} (build ${NEXT_BUILD})"
+              git push origin HEAD:main
+            fi
+            TAG="v${CLEAN_VER}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            CLEAN_VER="${TAG#v}"
+          else
+            CLEAN_VER=$(awk -F'=' '/^MARKETING_VERSION/ {gsub(/[[:space:]]/, "", $2); print $2}' Build.xcconfig)
+            TAG="v${CLEAN_VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned Mihomo arm64 runtime
+        uses: actions/cache@v4
+        with:
+          path: |
+            Vendor
+            Meridian/Resources/Mihomo
+          key: wqclash-arm64-deps-v1.19.31-${{ hashFiles('Scripts/prepare-core.sh') }}
+
+      - name: Run arm64 unit tests & Release build
+        run: |
+          ./Scripts/test.sh arm64
+          ./Scripts/build.sh Release
+
+      - name: Generate release notes & Ed25519-signed appcast.json
+        env:
+          WQCLASH_UPDATE_PRIVATE_KEY: ${{ secrets.WQCLASH_UPDATE_PRIVATE_KEY }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if [[ -n "${INPUT_NOTES}" ]]; then
+            printf '%s\n' "${INPUT_NOTES}" > work/release-notes.md
+          else
+            PREV_TAG=$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || echo "")
+            if [[ -n "${PREV_TAG}" && "${PREV_TAG}" != "deps-"* ]]; then
+              git log "${PREV_TAG}..HEAD" --pretty=format:"- %s" --no-merges | head -n 12 > work/release-notes.md
+            else
+              git log -n 8 --pretty=format:"- %s" --no-merges > work/release-notes.md
+            fi
+          fi
+          swift Scripts/sign-release.swift \
+            --app WQClash.app \
+            --zip WQClash-macOS.zip \
+            --output appcast.json \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${RELEASE_TAG}" \
+            --notes-file work/release-notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" WQClash-macOS.zip appcast.json --clobber
+          else
+            gh release create "${RELEASE_TAG}" WQClash-macOS.zip appcast.json \
+              --title "WQClash ${RELEASE_VERSION}" \
+              --notes-file work/release-notes.md
+          fi
