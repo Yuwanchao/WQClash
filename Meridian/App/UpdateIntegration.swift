@@ -270,7 +270,7 @@ extension AppStore {
 
             let stopped = await stop()
             guard stopped else {
-                try? FileManager.default.removeItem(at: prestagedSibling)
+                AppUpdateInstaller.cleanPrestagedSibling(prestagedSibling)
                 switching = false
                 updateStatus = .ready(staged)
                 rescheduleAutomaticUpdateLoop()
@@ -286,7 +286,7 @@ extension AppStore {
                 stoppedForUpdate = true
                 NSApp.terminate(nil)
             } catch {
-                try? FileManager.default.removeItem(at: prestagedSibling)
+                AppUpdateInstaller.cleanPrestagedSibling(prestagedSibling)
                 switching = false
                 updateServiceStopped = false
                 updateStatus = .ready(staged)

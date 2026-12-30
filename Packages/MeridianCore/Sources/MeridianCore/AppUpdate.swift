@@ -1190,8 +1190,19 @@ public enum AppUpdateInstaller {
             verifyCodeSignature: verifyCodeSignature
         )
         let parent = targetAppURL.deletingLastPathComponent()
-        let sibling = parent.appendingPathComponent(".\(targetAppURL.lastPathComponent).updating.\(getpid())")
-        try? FileManager.default.removeItem(at: sibling)
+        let baseName = targetAppURL.deletingPathExtension().lastPathComponent
+        let container = parent.appendingPathComponent(".\(baseName)-updating-\(getpid())", isDirectory: true)
+        let sibling = container.appendingPathComponent(targetAppURL.lastPathComponent, isDirectory: true)
+        try? FileManager.default.removeItem(at: container)
+        do {
+            try FileManager.default.createDirectory(
+                at: container,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            throw AppUpdateError.readOnlyInstallLocation(staged.appURL)
+        }
 
         let copyStatus = try await AppUpdateBundleValidator.runSystemTool(
             "/usr/bin/ditto",
@@ -1199,7 +1210,7 @@ public enum AppUpdateInstaller {
             timeoutSeconds: 60
         )
         guard copyStatus == 0 else {
-            try? FileManager.default.removeItem(at: sibling)
+            try? FileManager.default.removeItem(at: container)
             throw AppUpdateError.readOnlyInstallLocation(staged.appURL)
         }
         _ = try? await AppUpdateBundleValidator.runSystemTool(
@@ -1215,45 +1226,70 @@ public enum AppUpdateInstaller {
                 verifyCodeSignature: verifyCodeSignature
             )
         } catch {
-            try? FileManager.default.removeItem(at: sibling)
+            try? FileManager.default.removeItem(at: container)
             throw error
         }
         return sibling
+    }
+
+    public static func cleanPrestagedSibling(_ prestagedSiblingURL: URL) {
+        let parent = prestagedSiblingURL.deletingLastPathComponent()
+        if parent.lastPathComponent.hasPrefix(".") && parent.lastPathComponent.contains("-updating-") {
+            try? FileManager.default.removeItem(at: parent)
+        } else {
+            try? FileManager.default.removeItem(at: prestagedSiblingURL)
+        }
     }
 
     public static func spawnDetachedSwapper(
         currentPID: Int32 = getpid(),
         prestagedSiblingURL: URL,
         targetAppURL: URL,
-        stageDirectoryToClean: URL
+        stageDirectoryToClean: URL,
+        relaunch: Bool = true
     ) throws {
-        let backupURL = targetAppURL.deletingLastPathComponent()
-            .appendingPathComponent(".\(targetAppURL.lastPathComponent).backup.\(currentPID)")
+        let targetParent = targetAppURL.deletingLastPathComponent()
+        let baseName = targetAppURL.deletingPathExtension().lastPathComponent
+        let backupURL = targetParent.appendingPathComponent(".\(baseName)-backup-\(currentPID).app")
+        let prestageContainer = prestagedSiblingURL.deletingLastPathComponent()
+        let prestageDirPath = (prestageContainer.lastPathComponent.hasPrefix(".") && prestageContainer.lastPathComponent.contains("-updating-"))
+            ? prestageContainer.path
+            : ""
         let script = """
-        set -eu
-        i=0
-        while kill -0 "$WQ_PID" 2>/dev/null; do
-          i=$((i + 1))
-          if [ "$i" -ge 120 ]; then
-            rm -rf "$WQ_NEW_APP" 2>/dev/null || true
-            exit 1
+        /usr/bin/nohup /bin/sh -c '
+          set -eu
+          i=0
+          while kill -0 "$WQ_PID" 2>/dev/null; do
+            i=$((i + 1))
+            if [ "$i" -ge 150 ]; then
+              rm -rf "$WQ_NEW_APP" 2>/dev/null || true
+              [ -n "$WQ_PRESTAGE_DIR" ] && rm -rf "$WQ_PRESTAGE_DIR" 2>/dev/null || true
+              exit 1
+            fi
+            /bin/sleep 0.1
+          done
+          rm -rf "$WQ_BACKUP_APP" 2>/dev/null || true
+          if mv "$WQ_TARGET_APP" "$WQ_BACKUP_APP"; then
+            if mv "$WQ_NEW_APP" "$WQ_TARGET_APP"; then
+              rm -rf "$WQ_BACKUP_APP" "$WQ_STAGE_DIR" 2>/dev/null || true
+              [ -n "$WQ_PRESTAGE_DIR" ] && rm -rf "$WQ_PRESTAGE_DIR" 2>/dev/null || true
+              /usr/bin/xattr -dr com.apple.quarantine "$WQ_TARGET_APP" 2>/dev/null || true
+              if [ "$WQ_RELAUNCH" = "1" ]; then
+                /bin/sleep 0.15
+                /usr/bin/open "$WQ_TARGET_APP"
+              fi
+              exit 0
+            else
+              mv "$WQ_BACKUP_APP" "$WQ_TARGET_APP" 2>/dev/null || true
+            fi
           fi
-          /bin/sleep 0.1
-        done
-        rm -rf "$WQ_BACKUP_APP" 2>/dev/null || true
-        if mv "$WQ_TARGET_APP" "$WQ_BACKUP_APP"; then
-          if mv "$WQ_NEW_APP" "$WQ_TARGET_APP"; then
-            rm -rf "$WQ_BACKUP_APP" "$WQ_STAGE_DIR" 2>/dev/null || true
-            /usr/bin/xattr -dr com.apple.quarantine "$WQ_TARGET_APP" 2>/dev/null || true
+          rm -rf "$WQ_NEW_APP" 2>/dev/null || true
+          [ -n "$WQ_PRESTAGE_DIR" ] && rm -rf "$WQ_PRESTAGE_DIR" 2>/dev/null || true
+          if [ "$WQ_RELAUNCH" = "1" ]; then
             /usr/bin/open "$WQ_TARGET_APP"
-            exit 0
-          else
-            mv "$WQ_BACKUP_APP" "$WQ_TARGET_APP" 2>/dev/null || true
           fi
-        fi
-        rm -rf "$WQ_NEW_APP" 2>/dev/null || true
-        /usr/bin/open "$WQ_TARGET_APP"
-        exit 1
+          exit 1
+        ' >/dev/null 2>&1 &
         """
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -1262,13 +1298,16 @@ public enum AppUpdateInstaller {
             "PATH": "/usr/bin:/bin",
             "WQ_PID": String(currentPID),
             "WQ_NEW_APP": prestagedSiblingURL.path,
+            "WQ_PRESTAGE_DIR": prestageDirPath,
             "WQ_TARGET_APP": targetAppURL.path,
             "WQ_BACKUP_APP": backupURL.path,
-            "WQ_STAGE_DIR": stageDirectoryToClean.path
+            "WQ_STAGE_DIR": stageDirectoryToClean.path,
+            "WQ_RELAUNCH": relaunch ? "1" : "0"
         ]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
+        process.waitUntilExit()
     }
 }

@@ -343,6 +343,91 @@ struct AppUpdateTests {
         let elapsed = clock.now - start
         #expect(elapsed < .seconds(5))
     }
+
+    @Test func prestageSiblingPreservesAppExtensionAndSwapsAtomically() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("wqclash-swap-\(UUID().uuidString)", isDirectory: true)
+        let installDir = tempRoot.appendingPathComponent("Applications", isDirectory: true)
+        try FileManager.default.createDirectory(at: installDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        // 1. Create an existing installed v1.6.3 app bundle
+        let oldZip = try await makeSignedDummyAppZip(in: tempRoot, version: "1.6.3", build: 32)
+        let oldZipURL = tempRoot.appendingPathComponent("old.zip")
+        try oldZip.write(to: oldZipURL)
+        let unpackStatus = try await AppUpdateBundleValidator.runSystemTool(
+            "/usr/bin/ditto",
+            arguments: ["-x", "-k", oldZipURL.path, installDir.path]
+        )
+        #expect(unpackStatus == 0)
+        let installedApp = installDir.appendingPathComponent("WQClash.app", isDirectory: true)
+        #expect(FileManager.default.fileExists(atPath: installedApp.path))
+
+        // 2. Stage a verified v1.6.4 update
+        let key = Curve25519.Signing.PrivateKey()
+        let privB64 = key.rawRepresentation.base64EncodedString()
+        let pubB64 = key.publicKey.rawRepresentation.base64EncodedString()
+
+        let newZip = try await makeSignedDummyAppZip(in: tempRoot, version: "1.6.4", build: 33)
+        let manifest = try AppUpdateManifest.sign(
+            version: "1.6.4",
+            build: 33,
+            publishedAt: "2026-12-30T15:00:00Z",
+            minimumSystemVersion: "14.0",
+            downloadURL: "https://github.com/Yuwanchao/WQClash/releases/download/v1.6.4/WQClash-macOS.zip",
+            sha256: AppUpdateSecurity.sha256Hex(newZip),
+            size: newZip.count,
+            notes: "- 修复热替换暂存包后缀校验",
+            privateKeyBase64: privB64
+        )
+        let transport = MockUpdateTransport(manifestData: try JSONEncoder().encode(manifest), archiveBytes: newZip)
+        let coordinator = AppUpdateCoordinator(root: tempRoot, transport: transport)
+        let outcome = try await coordinator.checkAndStage(
+            repository: "Yuwanchao/WQClash",
+            publicKeyBase64: pubB64,
+            currentVersion: "1.6.3",
+            currentBuild: 32
+        )
+        guard case .ready(let staged) = outcome else {
+            Issue.record("Expected staged v1.6.4 update")
+            return
+        }
+
+        // 3. Prestage sibling next to installed WQClash.app (must keep `.app` extension and pass codesign)
+        let prestaged = try await AppUpdateInstaller.prestageSibling(
+            from: staged,
+            alongside: installedApp
+        )
+        #expect(prestaged.pathExtension == "app")
+        #expect(prestaged.lastPathComponent == "WQClash.app")
+
+        // 4. Spawn dummy exiting process and verify detached swapper replaces WQClash.app with v1.6.4
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["0.2"]
+        try sleeper.run()
+
+        try AppUpdateInstaller.spawnDetachedSwapper(
+            currentPID: sleeper.processIdentifier,
+            prestagedSiblingURL: prestaged,
+            targetAppURL: installedApp,
+            stageDirectoryToClean: staged.stageDirectory,
+            relaunch: false
+        )
+
+        for _ in 0..<40 {
+            if !FileManager.default.fileExists(atPath: staged.stageDirectory.path) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+
+        try await AppUpdateBundleValidator.validateBundle(
+            at: installedApp,
+            manifest: manifest
+        )
+        #expect(!FileManager.default.fileExists(atPath: prestaged.deletingLastPathComponent().path))
+        #expect(!FileManager.default.fileExists(atPath: staged.stageDirectory.path))
+    }
 }
 
 private actor BlockingUpdateTransport: AppUpdateTransport {
