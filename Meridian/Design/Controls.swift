@@ -75,11 +75,7 @@ struct SlidingPill<Item: Hashable>: View {
                         if enter { hovered = item }
                         else if hovered == item { hovered = nil }
                     }
-                    .overlay {
-                        if focus == item {
-                            Capsule().strokeBorder(P.sky.opacity(0.44), lineWidth: 1).allowsHitTesting(false)
-                        }
-                    }
+                    .meridianFocusRing(Capsule(), active: focus == item)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
@@ -119,7 +115,7 @@ struct ToggleCapsule: View {
                         .foregroundStyle(enabled ? P.inkPrimary : P.inkSecondary)
                         .font(.ui(12, enabled ? .semibold : .medium))
                 }
-                Capsule().fill(enabled ? P.jade : P.borderStrong)
+                Capsule().fill(enabled ? P.jade : P.controlBorder)
                     .frame(width: 32, height: 18)
                     .overlay(alignment: enabled ? .trailing : .leading) {
                         Circle().fill(.white).frame(width: 14, height: 14)
@@ -175,7 +171,11 @@ struct GhostRow: View {
                 if let icon { Image(systemName: icon).frame(width: 15) }
                 Text(title).font(.ui(12.5, .medium)).lineLimit(1)
                 Spacer(minLength: 6)
-                if let trailing { Text(trailing).font(.telemetry(11.5)).opacity(0.72) }
+                if let trailing {
+                    Text(trailing)
+                        .font(.telemetry(11.5))
+                        .foregroundStyle(destructive ? P.roseInk : selected ? P.skyInk : P.inkSecondary)
+                }
                 else if selected { Image(systemName: "checkmark").font(.ui(11, .semibold)) }
             }
             .padding(.horizontal, 10).frame(height: 31)
@@ -215,11 +215,11 @@ struct OutlineAction: ButtonStyle {
                         .shadow(color: .black.opacity(dark ? 0.28 : 0.13), radius: 3.5, y: 1.5)
                 } else if alertTone {
                     Capsule().fill(tone.wash.opacity(0.65))
-                        .overlay(Capsule().strokeBorder(tone.base.opacity(0.28), lineWidth: 0.75))
+                        .overlay(Capsule().strokeBorder(tone.base, lineWidth: 1))
                 } else {
                     Capsule()
                         .fill(dark ? Color.white.opacity(0.065) : Color.white.opacity(0.86))
-                        .overlay(Capsule().strokeBorder(P.borderStrong.opacity(0.85), lineWidth: 0.75))
+                        .overlay(Capsule().strokeBorder(P.controlBorder, lineWidth: 1))
                 }
             }
             .contentShape(Capsule())
@@ -246,6 +246,16 @@ struct FixedMetricSlot: ViewModifier {
 extension View {
     func fixedMetricSlot(width: CGFloat, alignment: Alignment = .trailing) -> some View {
         modifier(FixedMetricSlot(width: width, alignment: alignment))
+    }
+
+    func meridianFocusRing<S: InsettableShape>(_ shape: S, active: Bool, lineWidth: CGFloat = 1.75) -> some View {
+        overlay {
+            if active {
+                shape
+                    .strokeBorder(P.focusRing, lineWidth: lineWidth)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 }
 

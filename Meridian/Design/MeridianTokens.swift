@@ -2,9 +2,28 @@ import SwiftUI
 import AppKit
 
 enum MeridianPalette {
-    static func adaptive(light: NSColor, dark: NSColor) -> Color {
+    static func adaptive(
+        light: NSColor,
+        dark: NSColor,
+        lightHighContrast: NSColor? = nil,
+        darkHighContrast: NSColor? = nil
+    ) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            switch appearance.bestMatch(from: [
+                .accessibilityHighContrastDarkAqua,
+                .accessibilityHighContrastAqua,
+                .darkAqua,
+                .aqua
+            ]) {
+            case .accessibilityHighContrastDarkAqua:
+                darkHighContrast ?? dark
+            case .accessibilityHighContrastAqua:
+                lightHighContrast ?? light
+            case .darkAqua:
+                dark
+            default:
+                light
+            }
         })
     }
 
@@ -18,12 +37,54 @@ enum MeridianPalette {
     }
 
     // Ink & Structural Hairlines
-    static let inkPrimary   = adaptive(light: hex(0x11151C), dark: hex(0xF4F6FA))
-    static let inkSecondary = adaptive(light: hex(0x141A24, alpha: 0.62), dark: hex(0xEEF2F7, alpha: 0.64))
-    static let inkTertiary  = adaptive(light: hex(0x141A24, alpha: 0.42), dark: hex(0xEEF2F7, alpha: 0.42))
-    static let hairline     = adaptive(light: hex(0x0F172A, alpha: 0.088), dark: hex(0xFFFFFF, alpha: 0.095))
-    static let borderStrong = adaptive(light: hex(0x0F172A, alpha: 0.15), dark: hex(0xFFFFFF, alpha: 0.16))
-    static let recessed     = adaptive(light: hex(0x0F172A, alpha: 0.044), dark: hex(0xFFFFFF, alpha: 0.062))
+    static let inkPrimary = adaptive(
+        light: hex(0x11151C),
+        dark: hex(0xF4F6FA),
+        lightHighContrast: hex(0x000000),
+        darkHighContrast: hex(0xFFFFFF)
+    )
+    static let inkSecondary = adaptive(
+        light: hex(0x141A24, alpha: 0.76),
+        dark: hex(0xEEF2F7, alpha: 0.78),
+        lightHighContrast: hex(0x11151C, alpha: 0.90),
+        darkHighContrast: hex(0xF4F6FA, alpha: 0.92)
+    )
+    static let inkTertiary = adaptive(
+        light: hex(0x141A24, alpha: 0.64),
+        dark: hex(0xEEF2F7, alpha: 0.62),
+        lightHighContrast: hex(0x11151C, alpha: 0.80),
+        darkHighContrast: hex(0xF4F6FA, alpha: 0.82)
+    )
+    static let hairline = adaptive(
+        light: hex(0x0F172A, alpha: 0.088),
+        dark: hex(0xFFFFFF, alpha: 0.095),
+        lightHighContrast: hex(0x0F172A, alpha: 0.28),
+        darkHighContrast: hex(0xFFFFFF, alpha: 0.28)
+    )
+    static let borderStrong = adaptive(
+        light: hex(0x0F172A, alpha: 0.15),
+        dark: hex(0xFFFFFF, alpha: 0.16),
+        lightHighContrast: hex(0x0F172A, alpha: 0.48),
+        darkHighContrast: hex(0xFFFFFF, alpha: 0.46)
+    )
+    static let controlBorder = adaptive(
+        light: hex(0x0F172A, alpha: 0.50),
+        dark: hex(0xFFFFFF, alpha: 0.42),
+        lightHighContrast: hex(0x0F172A, alpha: 0.72),
+        darkHighContrast: hex(0xFFFFFF, alpha: 0.66)
+    )
+    static let focusRing = adaptive(
+        light: hex(0x245F94),
+        dark: hex(0x74B2EB),
+        lightHighContrast: hex(0x163F66),
+        darkHighContrast: hex(0x9CC7F0)
+    )
+    static let recessed = adaptive(
+        light: hex(0x0F172A, alpha: 0.044),
+        dark: hex(0xFFFFFF, alpha: 0.062),
+        lightHighContrast: hex(0x0F172A, alpha: 0.08),
+        darkHighContrast: hex(0xFFFFFF, alpha: 0.10)
+    )
 
     // Architectural Marine & Signal Pigments
     static let sky      = adaptive(light: hex(0x2E6A9E), dark: hex(0x6AA3D8))

@@ -119,7 +119,8 @@ struct NodePickerBar: View {
         }
         .padding(.horizontal, 11).frame(width: 264, height: 32)
         .background(dark ? Color.white.opacity(0.06) : Color.white.opacity(0.80), in: shape)
-        .overlay(shape.strokeBorder(searching ? P.sky.opacity(0.55) : P.hairline, lineWidth: 0.75))
+        .overlay(shape.strokeBorder(P.controlBorder, lineWidth: 0.9).allowsHitTesting(false))
+        .meridianFocusRing(shape, active: searching)
     }
 
     private var regions: some View {
@@ -182,12 +183,14 @@ struct NodePickerBar: View {
                 if isFav {
                     Image(systemName: "star.fill")
                         .font(.ui(10))
-                        .foregroundStyle(active ? Color(rgb: 0xF5C29B) : P.coral)
+                        .foregroundStyle(active ? Color(rgb: 0xF5C29B) : P.coralInk)
                 }
                 Text(label).font(.ui(12, active || isFav ? .semibold : .medium))
-                Text(String(count)).font(.telemetry(11, .medium)).opacity(active ? 0.78 : 0.56)
+                Text(String(count))
+                    .font(.telemetry(11, .medium))
+                    .foregroundStyle(active ? Color.white : (isFav ? P.coralInk : P.inkTertiary))
             }
-            .foregroundStyle(active ? Color.white : (isFav ? P.coralInk : P.inkPrimary.opacity(0.80)))
+            .foregroundStyle(active ? Color.white : (isFav ? P.coralInk : P.inkPrimary))
             .padding(.horizontal, 11.5).frame(height: 30)
             .background {
                 if active {
@@ -219,10 +222,10 @@ struct NodePickerBar: View {
                         .foregroundStyle(P.jadeInk)
                 }
                 Text(filter.order.rawValue)
-                Image(systemName: "chevron.down").font(.ui(9, .semibold)).opacity(0.6)
+                Image(systemName: "chevron.down").font(.ui(9, .semibold)).foregroundStyle(P.inkSecondary)
             }
             .font(.ui(12, .medium))
-            .foregroundStyle(P.inkPrimary.opacity(0.82))
+            .foregroundStyle(P.inkPrimary)
             .padding(.horizontal, 10.5).frame(height: 30)
             .background(dark ? Color.white.opacity(0.065) : Color.white.opacity(0.78), in: shape)
             .overlay(shape.strokeBorder(P.hairline, lineWidth: 0.7))

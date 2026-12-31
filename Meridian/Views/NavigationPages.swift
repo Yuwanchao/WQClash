@@ -148,7 +148,7 @@ struct NodesPage: View {
                                         .font(.ui(12, isSelected ? .semibold : .medium))
                                     Text(countText)
                                         .font(.telemetry(10.8, .medium))
-                                        .opacity(isSelected ? 0.68 : 0.52)
+                                        .foregroundStyle(isSelected ? (dark ? Color.white : P.skyInk) : P.inkTertiary)
                                 }
                                 .foregroundStyle(isSelected ? (dark ? Color.white : P.skyInk) : P.inkSecondary)
                                 .padding(.horizontal, 12)
@@ -271,7 +271,13 @@ struct FilterStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.ui(12,.medium)).foregroundStyle(selected ? Color.white : P.inkSecondary)
             .lineLimit(1).padding(.horizontal, 12).frame(height: 30)
-            .background(selected ? P.sky : P.recessed, in: Capsule())
+            .background {
+                if selected {
+                    Capsule().fill(P.dockActiveGradient)
+                } else {
+                    Capsule().fill(P.recessed)
+                }
+            }
             .contentShape(Capsule()).opacity(configuration.isPressed ? 0.7 : 1)
             .meridianSelectableFilter(selected: selected)
     }
@@ -317,7 +323,8 @@ struct ConnectionsPage: View {
                     }
                 }
                 .padding(.horizontal,12).frame(width: 290,height:32).background(P.recessed,in:Capsule())
-                .overlay(Capsule().strokeBorder(searching ? P.sky.opacity(0.55) : P.hairline))
+                .overlay(Capsule().strokeBorder(P.controlBorder, lineWidth: 0.9).allowsHitTesting(false))
+                .meridianFocusRing(Capsule(), active: searching)
                 Spacer()
                 Text(filter.isEmpty ? "\(list.count) 条活跃" : "符合条件 \(list.count) / \(store.telemetry.links.count)")
                     .font(.telemetry(12)).foregroundStyle(P.inkSecondary)
@@ -396,7 +403,8 @@ private struct RuleTesterCard: View {
                 .focused($focused)
                 .font(.telemetry()).padding(.horizontal,14).frame(height:34)
                 .background(P.recessed,in: Capsule())
-                .overlay(Capsule().strokeBorder(focused ? P.sky.opacity(0.55) : P.hairline))
+                .overlay(Capsule().strokeBorder(P.controlBorder, lineWidth: 0.9).allowsHitTesting(false))
+                .meridianFocusRing(Capsule(), active: focused)
                 .accessibilityIdentifier("rule.input")
                 .onExitCommand {
                     if test.isEmpty { focused = false } else { test = "" }
@@ -524,7 +532,8 @@ struct LogsPage: View {
                     }
                 }
                 .padding(.horizontal, 10).frame(width: 210, height: 30).background(P.recessed, in: Capsule())
-                .overlay(Capsule().strokeBorder(searching ? P.sky.opacity(0.55) : P.hairline))
+                .overlay(Capsule().strokeBorder(P.controlBorder, lineWidth: 0.9).allowsHitTesting(false))
+                .meridianFocusRing(Capsule(), active: searching)
                 Spacer()
                 Text(follow ? "实时流" : "已暂停").font(.telemetry(11.5)).foregroundStyle(follow ? P.inkTertiary : P.coralInk)
                 Button {

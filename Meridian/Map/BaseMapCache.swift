@@ -15,15 +15,17 @@ struct MapKey: Hashable, Sendable {
     let height: Int
     let density: Double
     let dark: Bool
+    let increasedContrast: Bool
     let lens: MapLens
     let extent: MercatorViewport.Extent
     let stage: MercatorViewport.Stage
-    init(size: CGSize, displayScale: CGFloat, dark: Bool, lens: MapLens,
+    init(size: CGSize, displayScale: CGFloat, dark: Bool, increasedContrast: Bool = false, lens: MapLens,
          extent: MercatorViewport.Extent, stage: MercatorViewport.Stage) {
         width = max(1, Int(size.width.rounded()))
         height = max(1, Int(size.height.rounded()))
         density = min(3, max(2, displayScale))
         self.dark = dark
+        self.increasedContrast = increasedContrast
         self.lens = lens
         self.extent = extent.rasterExtent(rings: lens == .rtt)
         self.stage = stage
@@ -100,7 +102,9 @@ private struct ChartRenderer {
     let width: CGFloat
     let height: CGFloat
     var dark: Bool { key.dark }
+    var increasedContrast: Bool { key.increasedContrast }
     var dots: Bool { key.lens == .dots }
+    private var oceanHalo: CGColor { color(dark ? 0x0D1729 : 0xD9E5F1, 0.88) }
 
     init(key: MapKey) throws {
         self.key = key
@@ -155,19 +159,31 @@ private struct ChartRenderer {
         )
     }
 
-    private func label(_ text: String, at point: CGPoint, color: CGColor, centered: Bool = false, mono: Bool = true) {
-        let font = mono ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular) : NSFont.systemFont(ofSize: 12)
-        let attributes: [NSAttributedString.Key: Any] = [
+    private func label(_ text: String, at point: CGPoint, color: CGColor, halo: CGColor? = nil, centered: Bool = false, mono: Bool = true) {
+        let weight: NSFont.Weight = increasedContrast ? .medium : .regular
+        let font = mono ? NSFont.monospacedSystemFont(ofSize: 12, weight: weight) : NSFont.systemFont(ofSize: 12, weight: weight)
+        let fillAttributes: [NSAttributedString.Key: Any] = [
             .font: font, NSAttributedString.Key(kCTForegroundColorAttributeName as String): color
         ]
-        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
-        let length = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let fillLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: fillAttributes))
+        let length = CGFloat(CTLineGetTypographicBounds(fillLine, nil, nil, nil))
+        let origin = CGPoint(x: centered ? -length / 2 : 0, y: -4)
         context.saveGState()
         context.translateBy(x: point.x, y: point.y)
         context.scaleBy(x: 1, y: -1)
         context.textMatrix = .identity
-        context.textPosition = CGPoint(x: centered ? -length/2 : 0, y: -4)
-        CTLineDraw(line, context)
+        if let halo {
+            let haloAttributes: [NSAttributedString.Key: Any] = [
+                .font: font,
+                NSAttributedString.Key(kCTStrokeColorAttributeName as String): halo,
+                NSAttributedString.Key(kCTStrokeWidthAttributeName as String): CGFloat(22.0)
+            ]
+            let haloLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: haloAttributes))
+            context.textPosition = origin
+            CTLineDraw(haloLine, context)
+        }
+        context.textPosition = origin
+        CTLineDraw(fillLine, context)
         context.restoreGState()
     }
 
@@ -181,8 +197,11 @@ private struct ChartRenderer {
     }
 
     private func grid(avoiding landPath: CGPath) {
-        let color = color(dark ? 0x8CB4E2 : 0x46668A, dark ? 0.068 : 0.075)
-        let ink = self.color(dark ? 0xCCD6EA : 0x4A5E74, dark ? 0.24 : 0.26)
+        let color = color(dark ? 0x8CB4E2 : 0x46668A, increasedContrast ? (dark ? 0.14 : 0.15) : (dark ? 0.068 : 0.075))
+        let ink = self.color(
+            dark ? (increasedContrast ? 0xEEF5FC : 0xD2E1F4) : (increasedContrast ? 0x111E2C : 0x1E3348),
+            increasedContrast ? 0.96 : (dark ? 0.82 : 0.86)
+        )
         context.setStrokeColor(color)
         context.setLineWidth(0.65)
         let latLabelX = viewport.leftInset + 10
@@ -193,11 +212,10 @@ private struct ChartRenderer {
             if y > viewport.topInset + 16 && y < viewport.bottomLimit - 14 {
                 let box = CGRect(x: latLabelX - 2, y: y - 20, width: 34, height: 14)
                 if !touchesLand(box, in: landPath) {
-                    label(lat == 0 ? "0°" : "\(abs(lat))°" + (lat > 0 ? "N" : "S"), at: CGPoint(x: latLabelX, y: y-9), color: ink)
+                    label(lat == 0 ? "0°" : "\(abs(lat))°" + (lat > 0 ? "N" : "S"), at: CGPoint(x: latLabelX, y: y-9), color: ink, halo: oceanHalo)
                 }
             }
         }
-        let watermark = self.color(dark ? 0xCCD6EA : 0x4A5E74, dark ? 0.20 : 0.23)
         let lonStep = viewport.scale * .pi / 6 < 52 ? 60 : 30
         let leftClear = max(viewport.leftInset + 36, 440.0)
         let rightClear = max(leftClear, width - 610)
@@ -212,7 +230,7 @@ private struct ChartRenderer {
             let box = CGRect(x: x - 20, y: height - 22, width: 40, height: 14)
             guard !touchesLand(box, in: landPath) else { continue }
             lastLabelX = x
-            label(title, at: CGPoint(x: x, y: height-9), color: watermark, centered: true)
+            label(title, at: CGPoint(x: x, y: height-9), color: ink, halo: oceanHalo, centered: true)
         }
     }
 
@@ -362,17 +380,21 @@ private struct ChartRenderer {
     private func rings() {
         let center = viewport.project(viewport.origin.coord)
         let radius = viewport.scale * .pi / 180 * 23
+        let ringStroke = color(dark ? 0x9AC3E8 : 0x38628A, increasedContrast ? 0.62 : 0.43)
+        let labelInk = color(
+            dark ? (increasedContrast ? 0xEEF5FC : 0xA8CEEE) : (increasedContrast ? 0x112C4A : 0x1A436B),
+            increasedContrast ? 0.98 : (dark ? 0.90 : 0.92)
+        )
         context.saveGState()
         for i in 1...6 {
             let r = radius * Double(i)
             let frame = CGRect(x: center.x-r, y: center.y-r, width: 2*r, height: 2*r)
             context.setLineDash(phase: 0, lengths: [4,4])
             context.setLineWidth(1)
-            let ink = color(dark ? 0x9AC3E8 : 0x38628A,0.43)
-            context.setStrokeColor(ink)
+            context.setStrokeColor(ringStroke)
             context.strokeEllipse(in: frame)
             if center.x+r > viewport.leftInset + 24 && center.x+r < viewport.availableWidth-26 && radius >= 56 {
-                label("\(i*40)ms", at: CGPoint(x: center.x+r, y: center.y+16), color: ink, centered: true)
+                label("\(i*40)ms", at: CGPoint(x: center.x+r, y: center.y+16), color: labelInk, halo: oceanHalo, centered: true)
             }
         }
         context.restoreGState()

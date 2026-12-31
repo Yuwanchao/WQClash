@@ -18,6 +18,7 @@ struct FlightMap: View {
     @State private var renderedKey: MapKey?
     @State private var error = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.displayScale) private var scale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var phase
@@ -27,7 +28,7 @@ struct FlightMap: View {
             let size = bounds.size
             let dark = scheme == .dark
             let plot = RoutePlot(size:size,nodes:nodes,selected:selected,mode:mode,enabled:enabled,mediaID:mediaID,origin:origin)
-            let key = MapKey(size: size, displayScale: scale, dark: dark, lens: lens, extent: plot.extent, stage: plot.stage)
+            let key = MapKey(size: size, displayScale: scale, dark: dark, increasedContrast: contrast == .increased, lens: lens, extent: plot.extent, stage: plot.stage)
             ZStack {
                 if let base {
                     Image(decorative: base, scale: key.density)

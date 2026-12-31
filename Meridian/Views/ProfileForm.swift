@@ -114,7 +114,7 @@ struct ProfileForm: View {
                     }
                 case .file:
                     HStack {
-                        Image(systemName:"doc.text").foregroundStyle(P.teal)
+                        Image(systemName:"doc.text").foregroundStyle(P.tealInk)
                         Text(file?.lastPathComponent ?? "选择 .yaml 或 .yml 文件").lineLimit(1)
                         Spacer()
                         Button("选择文件…") { choosing = true }.buttonStyle(OutlineAction())

@@ -305,6 +305,7 @@ struct FlightStrokes: View {
     let plot: RoutePlot
     let hoveredID: String?
     let dark: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         Canvas { context, _ in
@@ -371,7 +372,13 @@ struct FlightStrokes: View {
         if let p = plot.distancePoint {
             occupied.append(CGRect(x:p.x-96,y:p.y-15,width:192,height:30))
         }
-        let subdued = (dark ? Color(rgb:0xD6E4F4) : Color(rgb:0x324B66)).opacity(0.45)
+        let increasedContrast = contrast == .increased
+        let subdued = (
+            dark
+                ? Color(rgb: increasedContrast ? 0xF0F6FC : 0xD6E4F4)
+                : Color(rgb: increasedContrast ? 0x111E2C : 0x1D334A)
+        ).opacity(increasedContrast ? 0.96 : (dark ? 0.85 : 0.88))
+        let haloColor = dark ? Color(rgb: 0x0D1729) : Color(rgb: 0xD9E5F1)
         for (name, city) in cities {
             if name == plot.viewport.origin.name { continue }
             let p = plot.viewport.project(city)
@@ -380,8 +387,16 @@ struct FlightStrokes: View {
                   plot.active?.points.contains(where: { r.contains($0) }) != true else { continue }
             occupied.append(r)
             context.fill(.dot(at:p,radius:1.9),with:.color(subdued))
-            context.draw(Text(name).font(.ui(11.5)).foregroundStyle(subdued),
-                         at:CGPoint(x:p.x+5,y:p.y),anchor:.leading)
+            let title = Text(name).font(.ui(11.5, increasedContrast ? .semibold : .medium))
+            let outline = context.resolve(title.foregroundStyle(haloColor))
+            let foreground = context.resolve(title.foregroundStyle(subdued))
+            var halo = context
+            halo.opacity = 0.85
+            for i in 0..<8 {
+                let theta = Double(i) * Double.pi / 4
+                halo.draw(outline, at: CGPoint(x: p.x + 5 + 1.5 * cos(theta), y: p.y + 1.5 * sin(theta)), anchor: .leading)
+            }
+            context.draw(foreground, at: CGPoint(x: p.x + 5, y: p.y), anchor: .leading)
         }
     }
 

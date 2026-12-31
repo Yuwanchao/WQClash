@@ -829,7 +829,7 @@ private struct InspectorCandidateRow: View {
                             if store.favoriteNodeIDs.contains(node.id) {
                                 Image(systemName: "star.fill")
                                     .font(.system(size: 9))
-                                    .foregroundStyle(P.coral)
+                                    .foregroundStyle(P.coralInk)
                             }
                             Text(node.displayTitle)
                                 .font(.ui(12.2, (hover || splitRole != nil) ? .semibold : .medium))
@@ -888,12 +888,13 @@ private struct InspectorCandidateRow: View {
         )
         .overlay(
             shape.strokeBorder(
-                pending || focused
+                pending
                     ? P.sky.opacity(0.45)
                     : (splitRole != nil || hover ? P.hairline : Color.clear),
                 lineWidth: 0.75
             )
         )
+        .meridianFocusRing(shape, active: focused)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hover)
         .onHover { enter in
             hover = enter
@@ -928,7 +929,7 @@ struct CandidateLabel: View {
                         RegionMark(region: node.region, size: 13)
                     }
                     if store.favoriteNodeIDs.contains(node.id) {
-                        Image(systemName: "star.fill").font(.ui(9)).foregroundStyle(P.coral)
+                        Image(systemName: "star.fill").font(.ui(9)).foregroundStyle(P.coralInk)
                             .accessibilityLabel("常用")
                     }
                     Text(node.displayTitle).font(.ui(12, hover ? .semibold : .medium)).lineLimit(1).truncationMode(.tail)
@@ -964,8 +965,9 @@ struct CandidateLabel: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(pending || focused ? P.sky.opacity(0.45) : .clear, lineWidth: 0.8)
+                .strokeBorder(pending ? P.sky.opacity(0.45) : .clear, lineWidth: 0.8)
         )
+        .meridianFocusRing(RoundedRectangle(cornerRadius: 8, style: .continuous), active: focused)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hover)
         .contentShape(Rectangle())
         .onHover { enter in

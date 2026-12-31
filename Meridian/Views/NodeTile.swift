@@ -150,12 +150,12 @@ struct NodeTile: View {
         .overlay {
             shape.strokeBorder(
                 selected ? P.sky.opacity(dark ? 0.62 : 0.48)
-                    : routeFocused ? P.sky.opacity(0.42)
-                    : (hovering && mayChoose ? P.borderStrong : .clear),
+                    : (hovering && mayChoose ? P.controlBorder : .clear),
                 lineWidth: selected ? 1.15 : 0.85
             )
             .allowsHitTesting(false)
         }
+        .meridianFocusRing(shape, active: routeFocused)
         .overlay(alignment: .bottom) {
             if compact && !selected { Hairline().padding(.horizontal, 10).allowsHitTesting(false) }
         }
@@ -197,10 +197,11 @@ struct NodeTile: View {
         Button { store.toggleFavorite(node) } label: {
             Image(systemName: saved ? "star.fill" : "star")
                 .font(.ui(12.5, .medium))
-                .foregroundStyle(saved ? P.coral : P.inkSecondary)
-                .opacity(saved ? 1 : (hovering || starFocused ? 0.85 : (compact ? 0 : 0.26)))
+                .foregroundStyle(saved ? P.coralInk : (hovering || starFocused ? P.inkSecondary : P.controlBorder))
+                .opacity(saved || hovering || starFocused || !compact ? 1 : 0)
                 .frame(width: 24, height: 24)
                 .background(starFocused ? P.coralWash : Color.clear, in: Circle())
+                .meridianFocusRing(Circle(), active: starFocused, lineWidth: 1.5)
                 .contentShape(Rectangle())
         }
         .buttonStyle(SoftPress()).focused($starFocused).focusEffectDisabled()
@@ -213,7 +214,7 @@ struct NodeTile: View {
         if pending {
             ProgressView().controlSize(.mini).frame(width: 14)
         } else if selected {
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(P.jade)
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(P.jadeInk)
                 .font(.ui(13.5, .semibold)).frame(width: 15)
         }
     }

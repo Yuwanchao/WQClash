@@ -433,13 +433,13 @@ struct JewelTelemetryCapsule: View {
                                         .frame(width: 6, height: 6)
                                     Text(slot.name)
                                         .font(.ui(11.2, slot.placeholder ? .medium : .semibold))
-                                        .foregroundStyle(slot.placeholder ? P.inkTertiary.opacity(0.7) : P.inkPrimary)
+                                        .foregroundStyle(slot.placeholder ? P.inkTertiary : P.inkPrimary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                     Spacer(minLength: 3)
                                     Text(slot.metric)
                                         .font(.telemetry(10.8, .semibold))
-                                        .foregroundStyle(slot.placeholder ? P.inkTertiary.opacity(0.6) : slot.tone.ink)
+                                        .foregroundStyle(slot.placeholder ? P.inkTertiary : slot.tone.ink)
                                         .lineLimit(1)
                                         .fixedSize()
                                 }
@@ -1095,7 +1095,7 @@ private struct ArcGaugeCanvas: View {
                                          y: center.y + sin(rad) * (tickOuter + (isMajor ? 0.9 : 0))))
                 context.stroke(
                     tick,
-                    with: .color(isMajor ? P.borderStrong : P.hairline),
+                    with: .color(isMajor ? P.controlBorder : P.hairline),
                     style: StrokeStyle(lineWidth: isMajor ? 1.1 : 0.75, lineCap: .round)
                 )
             }
@@ -1110,7 +1110,7 @@ private struct ArcGaugeCanvas: View {
             )
             context.stroke(
                 track,
-                with: .color(P.borderStrong.opacity(0.55)),
+                with: .color(P.controlBorder),
                 style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
             )
 
