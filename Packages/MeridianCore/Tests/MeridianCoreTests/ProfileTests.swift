@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import os
 import Testing
@@ -356,5 +357,197 @@ struct ProfileTests {
                 _ = try ConfigBuilder.count(groupProbe)
             }
         }
+    }
+
+    @Test func v2ProfileStorageLayoutPermissionsAndCleanup() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = TestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+        let item = try await vault.addRemote(name: "v2布局", address: "https://example.invalid/v2-secret")
+
+        let jsonURL = root.appendingPathComponent(item.id.uuidString + ".json")
+        let yamlURL = root.appendingPathComponent(item.id.uuidString + ".yaml")
+        let overridesURL = root.appendingPathComponent(item.id.uuidString + ".overrides.yaml")
+
+        #expect(FileManager.default.fileExists(atPath: jsonURL.path))
+        #expect(FileManager.default.fileExists(atPath: yamlURL.path))
+        #expect(!FileManager.default.fileExists(atPath: overridesURL.path))
+
+        for (url, perms) in [(root, 0o700), (jsonURL, 0o600), (yamlURL, 0o600)] {
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            #expect(attrs[.posixPermissions] as? Int == perms)
+        }
+
+        let jsonText = try String(contentsOf: jsonURL, encoding: .utf8)
+        let jsonObj = try #require(try JSONSerialization.jsonObject(with: Data(jsonText.utf8)) as? [String: Any])
+        #expect(jsonObj["formatVersion"] as? Int == 2)
+        #expect(jsonObj["yaml"] == nil && jsonObj["overrides"] == nil)
+        #expect(jsonText.contains("v2-secret"))
+        #expect(!jsonText.contains("proxies:") && !jsonText.contains("测试 A"))
+        #expect(try String(contentsOf: yamlURL, encoding: .utf8) == Self.sample)
+
+        try await vault.setOverrides("mode: global", for: item.id)
+        #expect(FileManager.default.fileExists(atPath: overridesURL.path))
+        #expect(try FileManager.default.attributesOfItem(atPath: overridesURL.path)[.posixPermissions] as? Int == 0o600)
+        #expect(try String(contentsOf: overridesURL, encoding: .utf8) == "mode: global")
+        let updatedJSON = try String(contentsOf: jsonURL, encoding: .utf8)
+        #expect(!updatedJSON.contains("mode: global") && !updatedJSON.contains("测试 A"))
+
+        try await vault.setOverrides("", for: item.id)
+        #expect(!FileManager.default.fileExists(atPath: overridesURL.path))
+        #expect(try await vault.content(item.id).overrides.isEmpty)
+
+        try await vault.delete(item.id)
+        #expect(!FileManager.default.fileExists(atPath: jsonURL.path))
+        #expect(!FileManager.default.fileExists(atPath: yamlURL.path))
+        #expect(!FileManager.default.fileExists(atPath: overridesURL.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+    }
+
+    @Test func legacyV1ProfileReadOnlyAndAtomicMigrationOnWrite() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = TestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+        let link = "https://example.invalid/legacy-token"
+        let seeded = try await vault.addRemote(name: "旧版订阅", address: link)
+        try await vault.setOverrides("hosts:\n  legacy.test: 127.0.0.1", for: seeded.id)
+        let record = try #require(try await vault.list().first(where: { $0.id == seeded.id }))
+        try await vault.delete(seeded.id)
+
+        let id = record.id
+        let jsonURL = root.appendingPathComponent(id.uuidString + ".json")
+        let yamlURL = root.appendingPathComponent(id.uuidString + ".yaml")
+        let overridesURL = root.appendingPathComponent(id.uuidString + ".overrides.yaml")
+
+        let recordObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(record))
+        let legacyOverrides = "hosts:\n  legacy.test: 127.0.0.1"
+        let legacyDoc: [String: Any] = [
+            "record": recordObj,
+            "yaml": Self.sample,
+            "overrides": legacyOverrides,
+            "subscriptionURL": link,
+            "selections": ["节点选择": "测试 A"],
+            "selectedMode": "rule"
+        ]
+        let legacyBytes = try JSONSerialization.data(withJSONObject: legacyDoc)
+        try PrivateFiles.write(legacyBytes, to: jsonURL)
+
+        let listed = try await vault.list()
+        #expect(listed.count == 1 && listed[0] == record && !listed[0].needsLink)
+        let content = try await vault.content(id)
+        #expect(content.yaml == Self.sample && content.overrides == legacyOverrides)
+        let session = try await vault.sessionState(id)
+        #expect(session.content == content && session.selections == ["节点选择": "测试 A"] && session.mode == .rule)
+        #expect(try Data(contentsOf: jsonURL) == legacyBytes)
+        #expect(!FileManager.default.fileExists(atPath: yamlURL.path))
+        #expect(!FileManager.default.fileExists(atPath: overridesURL.path))
+
+        try await vault.saveSelectionState(selections: ["节点选择": "测试 B"], mode: .global, for: id)
+
+        #expect(FileManager.default.fileExists(atPath: yamlURL.path))
+        #expect(FileManager.default.fileExists(atPath: overridesURL.path))
+        for url in [jsonURL, yamlURL, overridesURL] {
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            #expect(attrs[.posixPermissions] as? Int == 0o600)
+        }
+        let migratedObj = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: jsonURL)) as? [String: Any])
+        #expect(migratedObj["formatVersion"] as? Int == 2)
+        #expect(migratedObj["yaml"] == nil && migratedObj["overrides"] == nil)
+        #expect(migratedObj["subscriptionURL"] as? String == link)
+        #expect(try String(contentsOf: yamlURL, encoding: .utf8) == Self.sample)
+        #expect(try String(contentsOf: overridesURL, encoding: .utf8) == legacyOverrides)
+
+        let afterList = try await vault.list()
+        #expect(afterList.count == 1 && afterList[0] == record && !afterList[0].needsLink)
+        let afterContent = try await vault.content(id)
+        #expect(afterContent.yaml == Self.sample && afterContent.overrides == legacyOverrides)
+        let afterSession = try await vault.sessionState(id)
+        #expect(afterSession.selections == ["节点选择": "测试 B"] && afterSession.mode == .global)
+    }
+
+    @Test func selectionSavesAndListingDoNotTouchLargeYAML() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: TestSource())
+        let padding = String(repeating: "# " + String(repeating: "x", count: 100) + "\n", count: 21_000)
+        let largeYAML = Self.sample + "\n" + padding
+        #expect(largeYAML.utf8.count > 2 * 1024 * 1024)
+
+        let item = try await vault.addLocal(name: "大订阅", yaml: largeYAML)
+        let jsonURL = root.appendingPathComponent(item.id.uuidString + ".json")
+        let yamlURL = root.appendingPathComponent(item.id.uuidString + ".yaml")
+
+        var beforeStat = stat()
+        #expect(stat(yamlURL.path, &beforeStat) == 0)
+
+        try await vault.saveSelectionState(selections: ["节点选择": "测试 B"], mode: .global, for: item.id)
+        let listed = try await vault.list()
+        #expect(listed.map(\.id) == [item.id])
+
+        var afterStat = stat()
+        #expect(stat(yamlURL.path, &afterStat) == 0)
+        #expect(beforeStat.st_ino == afterStat.st_ino)
+        #expect(beforeStat.st_mtimespec.tv_sec == afterStat.st_mtimespec.tv_sec)
+        #expect(beforeStat.st_mtimespec.tv_nsec == afterStat.st_mtimespec.tv_nsec)
+
+        let jsonSize = try Data(contentsOf: jsonURL).count
+        #expect(jsonSize < 4096)
+        #expect(try await vault.content(item.id).yaml == largeYAML)
+        let state = try await vault.sessionState(item.id)
+        #expect(state.selections == ["节点选择": "测试 B"] && state.mode == .global)
+    }
+
+    @Test func profileVaultMetadataSplitBenchmark() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: TestSource())
+        let padding = String(repeating: "# " + String(repeating: "a", count: 100) + "\n", count: 20_500)
+        let twoMiBYAML = Self.sample + "\n" + padding
+        #expect(twoMiBYAML.utf8.count >= 2 * 1024 * 1024)
+
+        var ids: [UUID] = []
+        var initialStats: [UUID: stat] = [:]
+        for i in 0..<5 {
+            let record = try await vault.addLocal(name: "基准订阅 \(i + 1)", yaml: twoMiBYAML)
+            ids.append(record.id)
+            var st = stat()
+            let yamlURL = root.appendingPathComponent(record.id.uuidString + ".yaml")
+            #expect(stat(yamlURL.path, &st) == 0)
+            initialStats[record.id] = st
+        }
+
+        var totalBytesWritten = 0
+        let saveStart = ContinuousClock.now
+        for i in 0..<20 {
+            let id = ids[i % ids.count]
+            let mode: RouteMode = i.isMultiple(of: 2) ? .global : .rule
+            try await vault.saveSelectionState(selections: ["节点选择": i.isMultiple(of: 2) ? "测试 A" : "测试 B"],
+                                               mode: mode, for: id)
+            let jsonSize = try Data(contentsOf: root.appendingPathComponent(id.uuidString + ".json")).count
+            #expect(jsonSize < 4096)
+            totalBytesWritten += jsonSize
+        }
+        let saveElapsed = ContinuousClock.now - saveStart
+
+        let listStart = ContinuousClock.now
+        for _ in 0..<20 {
+            let records = try await vault.list()
+            #expect(records.count == 5)
+        }
+        let listElapsed = ContinuousClock.now - listStart
+
+        for id in ids {
+            let yamlURL = root.appendingPathComponent(id.uuidString + ".yaml")
+            var st = stat()
+            #expect(stat(yamlURL.path, &st) == 0)
+            let before = try #require(initialStats[id])
+            #expect(before.st_ino == st.st_ino)
+            #expect(before.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec)
+            #expect(before.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec)
+        }
+        #expect(totalBytesWritten < 20 * 4096)
+        print("[ProfileVault Benchmark] 5x2MiB profiles: 20x saveSelectionState=\(saveElapsed) (\(totalBytesWritten) B written), 20x list=\(listElapsed)")
     }
 }
