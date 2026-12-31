@@ -153,9 +153,8 @@ public enum ConfigBuilder {
                     throw MeridianError.unsupportedProfile
                 }
                 if type == "http" {
-                    guard let url = provider["url"]?.string, let components = URLComponents(string:url),
-                          components.scheme?.lowercased() == "https",
-                          let host = components.host, !SecureSubscriptionSource.isBlockedHost(host) else {
+                    guard let url = provider["url"]?.string,
+                          (try? SecureSubscriptionSource.parse(url)) != nil else {
                         throw MeridianError.unsupportedProfile
                     }
                     provider["path"] = Node("./providers/\(kind)-\(offset).yaml")

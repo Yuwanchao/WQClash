@@ -78,8 +78,12 @@ final class RejectRedirect: NSObject, URLSessionTaskDelegate, Sendable {
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
         guard allowHTTPSRedirects,
-              let url = request.url, url.scheme?.lowercased() == "https",
-              let host = url.host, !SecureSubscriptionSource.isBlockedHost(host) else {
+              let url = request.url,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil,
+              let host = components.host, !host.isEmpty,
+              !SecureSubscriptionSource.isBlockedHost(host) else {
             completionHandler(nil)
             return
         }

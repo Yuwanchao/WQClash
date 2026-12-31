@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 import Testing
 import Yams
 @testable import MeridianCore
@@ -707,6 +708,167 @@ struct UserSimulationTests {
         )
         #expect(flow.displayChain == "台湾彰化 · GCP HY2")
         #expect(!flow.displayChain.unicodeScalars.contains { (0x1F1E6...0x1F1FF).contains($0.value) })
+    }
+
+    @Test func round24_canonicalizeIPLiteralsAndEmbeddedIPv4IPv6Prefixes() throws {
+        let alternateIPv4AndIPv6 = [
+            "https://127.1/sub",
+            "https://2130706433/sub",
+            "https://0x7f000001/sub",
+            "https://0177.0.0.1/sub",
+            "https://0x088869c5/sub",
+            "https://134744072/sub",
+            "https://[::127.0.0.1]/sub",
+            "https://[64:ff9b::127.0.0.1]/sub",
+            "https://[64:ff9b:1::127.0.0.1]/sub",
+            "https://[2002:7f00:0001::1]/sub"
+        ]
+        for url in alternateIPv4AndIPv6 {
+            #expect(throws: MeridianError.invalidURL, "Expected invalidURL for \(url)") {
+                _ = try SecureSubscriptionSource.parse(url)
+            }
+        }
+
+        // Canonical public IPv4 remains valid
+        #expect(try SecureSubscriptionSource.parse("https://8.136.105.197/sub").host == "8.136.105.197")
+
+        // isLoopbackOrLinkLocal also rejects non-canonical IPv4 and embedded-IPv4 IPv6 prefixes
+        for host in ["127.1", "2130706433", "0x7f000001", "0177.0.0.1", "::127.0.0.1", "64:ff9b::127.0.0.1", "64:ff9b:1::127.0.0.1", "2002:7f00:0001::1"] {
+            #expect(SecureSubscriptionSource.isLoopbackOrLinkLocal(host), "Expected loopback/non-canonical block for \(host)")
+        }
+
+        // ConfigBuilder.count rejects alternate IPv4 and embedded-IPv4 IPv6 in both proxy-providers and rule-providers
+        let providerURLs = [
+            "https://127.1/providers.yaml",
+            "https://2130706433/providers.yaml",
+            "https://0x7f000001/providers.yaml",
+            "https://0177.0.0.1/providers.yaml",
+            "https://[::127.0.0.1]/providers.yaml",
+            "https://[64:ff9b::127.0.0.1]/providers.yaml",
+            "https://[64:ff9b:1::127.0.0.1]/providers.yaml",
+            "https://[2002:7f00:0001::1]/providers.yaml"
+        ]
+        for url in providerURLs {
+            let proxyProviderProfile = ProfileContent(yaml: """
+            proxy-providers:
+              internal:
+                type: http
+                url: \(url)
+            """)
+            #expect(throws: MeridianError.unsupportedProfile, "Expected unsupportedProfile for proxy-provider \(url)") {
+                _ = try ConfigBuilder.count(proxyProviderProfile)
+            }
+
+            let ruleProviderProfile = ProfileContent(yaml: """
+            proxies:
+              - { name: P1, type: http, server: 8.136.105.197, port: 443 }
+            rule-providers:
+              internal:
+                type: http
+                url: \(url)
+            """)
+            #expect(throws: MeridianError.unsupportedProfile, "Expected unsupportedProfile for rule-provider \(url)") {
+                _ = try ConfigBuilder.count(ruleProviderProfile)
+            }
+        }
+    }
+
+    @Test func round25_postDNSDelegateEnforcesBlocklistForDirectAndNonDirectFetches() {
+        let blockedAddresses = [
+            "127.0.0.1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "fc00::1",
+            "::127.0.0.1",
+            "64:ff9b::127.0.0.1"
+        ]
+        for direct in [false, true] {
+            for address in blockedAddresses {
+                let delegate = SubscriptionFetchDelegate(limit: ConfigBuilder.maximumBytes, direct: direct)
+                delegate.recordTransactionSummaries([
+                    NetworkTransactionSummary(
+                        resourceFetchType: .networkLoad,
+                        isProxyConnection: false,
+                        remoteAddress: address
+                    )
+                ])
+                #expect(delegate.recordedFailure == .invalidURL, "Expected block for \(address) when direct=\(direct)")
+            }
+
+            // Clash TUN fake-ip (198.18.0.0/15) and public IPv4 remain allowed
+            for allowed in ["198.18.0.5", "198.19.255.1", "8.136.105.197"] {
+                let delegate = SubscriptionFetchDelegate(limit: ConfigBuilder.maximumBytes, direct: direct)
+                delegate.recordTransactionSummaries([
+                    NetworkTransactionSummary(
+                        resourceFetchType: .networkLoad,
+                        isProxyConnection: false,
+                        remoteAddress: allowed
+                    )
+                ])
+                #expect(delegate.recordedFailure == nil, "Expected allow for \(allowed) when direct=\(direct)")
+            }
+
+            // Proxied connections (isProxyConnection == true) are exempt
+            let proxiedDelegate = SubscriptionFetchDelegate(limit: ConfigBuilder.maximumBytes, direct: direct)
+            proxiedDelegate.recordTransactionSummaries([
+                NetworkTransactionSummary(
+                    resourceFetchType: .networkLoad,
+                    isProxyConnection: true,
+                    remoteAddress: "127.0.0.1"
+                )
+            ])
+            #expect(proxiedDelegate.recordedFailure == nil)
+        }
+    }
+
+    @Test func round26_preConnectionDNSPreventsLoopbackConnection() async throws {
+        // Real getaddrinfo resolution of localhost must resolve to blocked loopback address(es)
+        let localhostAddresses = try SecureSubscriptionSource.resolveAddresses(for: "localhost")
+        #expect(!localhostAddresses.isEmpty)
+        #expect(localhostAddresses.allSatisfy { SecureSubscriptionSource.isBlockedResolvedAddress($0) })
+
+        // Start a real loopback TCP listener and verify zero TCP connections are accepted
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: parameters)
+        defer { listener.cancel() }
+
+        let accepted = LockedBox(0)
+        let readyPort = AsyncStream<UInt16?>.makeStream()
+        listener.stateUpdateHandler = { [weak listener] state in
+            switch state {
+            case .ready: readyPort.continuation.yield(listener?.port?.rawValue)
+            case .failed, .cancelled: readyPort.continuation.yield(nil)
+            default: return
+            }
+            readyPort.continuation.finish()
+        }
+        listener.newConnectionHandler = { conn in
+            accepted.withLock { $0 += 1 }
+            conn.cancel()
+        }
+        listener.start(queue: .global(qos: .utility))
+
+        var boundPort: UInt16?
+        for await port in readyPort.stream {
+            boundPort = port
+            break
+        }
+        let port = try #require(boundPort)
+
+        let source = SecureSubscriptionSource(
+            resolveHost: { _ in ["127.0.0.1"] },
+            hasProxy: { _ in false }
+        )
+        let target = try #require(URL(string: "https://rebind.example.test:\(port)/sub"))
+        await #expect(throws: MeridianError.invalidURL) {
+            _ = try await source.download(target)
+        }
+        #expect(accepted.withLock { $0 } == 0)
     }
 }
 

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import os
@@ -11,23 +12,42 @@ protocol SubscriptionSource: Sendable {
     func download(_ url: URL) async throws -> RemoteDocument
 }
 
-private final class SubscriptionFetchDelegate: NSObject, URLSessionDataDelegate, Sendable {
+struct NetworkTransactionSummary: Sendable {
+    let resourceFetchType: URLSessionTaskMetrics.ResourceFetchType
+    let isProxyConnection: Bool
+    let remoteAddress: String?
+}
+
+final class SubscriptionFetchDelegate: NSObject, URLSessionDataDelegate, Sendable {
     private struct State {
         var data = Data()
         var response: URLResponse?
         var redirects = 0
-        var failure: MeridianError?
+        var failure: (any Error)?
         var continuation: CheckedContinuation<(Data, URLResponse), Error>?
     }
 
     private let limit: Int
     private let direct: Bool
+    private let resolveHost: SecureSubscriptionSource.HostResolver
+    private let hasProxy: SecureSubscriptionSource.ProxyDetector
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    init(limit: Int, direct: Bool) {
+    init(
+        limit: Int,
+        direct: Bool,
+        resolveHost: @escaping SecureSubscriptionSource.HostResolver = SecureSubscriptionSource.resolveAddresses(for:),
+        hasProxy: @escaping SecureSubscriptionSource.ProxyDetector = SecureSubscriptionSource.hasSystemProxy(for:)
+    ) {
         self.limit = limit
         self.direct = direct
+        self.resolveHost = resolveHost
+        self.hasProxy = hasProxy
         super.init()
+    }
+
+    var recordedFailure: MeridianError? {
+        state.withLock { $0.failure as? MeridianError }
     }
 
     func perform(with session: URLSession, request: URLRequest) async throws -> (Data, URLResponse) {
@@ -57,21 +77,30 @@ private final class SubscriptionFetchDelegate: NSObject, URLSessionDataDelegate,
         guard [301, 302, 303, 307, 308].contains(response.statusCode),
               let rawURL = request.url,
               var components = URLComponents(url: rawURL, resolvingAgainstBaseURL: true) else {
-            state.withLock { $0.failure = .invalidURL }
+            state.withLock { $0.failure = MeridianError.invalidURL }
             completionHandler(nil)
             return
         }
         components.fragment = nil
         guard let targetText = components.string,
               let safeURL = try? SecureSubscriptionSource.parse(targetText) else {
-            state.withLock { $0.failure = .invalidURL }
+            state.withLock { $0.failure = MeridianError.invalidURL }
             completionHandler(nil)
             return
+        }
+        if direct || !hasProxy(safeURL) {
+            do {
+                try SecureSubscriptionSource.validateResolvedHostSync(for: safeURL, resolveHost: resolveHost)
+            } catch {
+                state.withLock { if $0.failure == nil { $0.failure = error } }
+                completionHandler(nil)
+                return
+            }
         }
         let withinLimit = state.withLock { current -> Bool in
             current.redirects += 1
             if current.redirects > 5 {
-                current.failure = .invalidURL
+                current.failure = MeridianError.invalidURL
                 return false
             }
             return true
@@ -95,7 +124,7 @@ private final class SubscriptionFetchDelegate: NSObject, URLSessionDataDelegate,
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         if response.expectedContentLength > Int64(limit) {
-            state.withLock { $0.failure = .oversized }
+            state.withLock { $0.failure = MeridianError.oversized }
             completionHandler(.cancel)
             return
         }
@@ -106,7 +135,7 @@ private final class SubscriptionFetchDelegate: NSObject, URLSessionDataDelegate,
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let exceeded = state.withLock { current -> Bool in
             guard current.data.count + data.count <= limit else {
-                current.failure = .oversized
+                current.failure = MeridianError.oversized
                 return true
             }
             current.data.append(data)
@@ -115,17 +144,27 @@ private final class SubscriptionFetchDelegate: NSObject, URLSessionDataDelegate,
         if exceeded { dataTask.cancel() }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        guard direct else { return }
-        let blocked = metrics.transactionMetrics.contains { metric in
+    func recordTransactionSummaries(_ transactions: [NetworkTransactionSummary]) {
+        let blocked = transactions.contains { metric in
             guard metric.resourceFetchType == .networkLoad,
                   !metric.isProxyConnection,
                   let remote = metric.remoteAddress else { return false }
-            return SecureSubscriptionSource.isLoopbackOrLinkLocal(remote)
+            return SecureSubscriptionSource.isBlockedResolvedAddress(remote)
         }
         if blocked {
-            state.withLock { if $0.failure == nil { $0.failure = .invalidURL } }
+            state.withLock { if $0.failure == nil { $0.failure = MeridianError.invalidURL } }
         }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let summaries = metrics.transactionMetrics.map {
+            NetworkTransactionSummary(
+                resourceFetchType: $0.resourceFetchType,
+                isProxyConnection: $0.isProxyConnection,
+                remoteAddress: $0.remoteAddress
+            )
+        }
+        recordTransactionSummaries(summaries)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
@@ -148,8 +187,22 @@ private final class SubscriptionFetchDelegate: NSObject, URLSessionDataDelegate,
 }
 
 struct SecureSubscriptionSource: SubscriptionSource {
+    typealias HostResolver = @Sendable (String) throws -> [String]
+    typealias ProxyDetector = @Sendable (URL) -> Bool
+
     private static let invisibleCharacters = CharacterSet.whitespacesAndNewlines
         .union(CharacterSet(charactersIn: "\u{200B}\u{200C}\u{200D}\u{FEFF}"))
+
+    private let resolveHost: HostResolver
+    private let hasProxy: ProxyDetector
+
+    init(
+        resolveHost: @escaping HostResolver = SecureSubscriptionSource.resolveAddresses(for:),
+        hasProxy: @escaping ProxyDetector = SecureSubscriptionSource.hasSystemProxy(for:)
+    ) {
+        self.resolveHost = resolveHost
+        self.hasProxy = hasProxy
+    }
 
     static func sanitizeUserInput(_ raw: String) -> (address: String, fragmentName: String?) {
         let cleaned = raw.trimmingCharacters(in: invisibleCharacters)
@@ -164,7 +217,7 @@ struct SecureSubscriptionSource: SubscriptionSource {
         return (base, suggested)
     }
 
-    static func isLoopbackOrLinkLocal(_ raw: String) -> Bool {
+    private static func normalizeHost(_ raw: String) -> String {
         var host = raw.trimmingCharacters(in: invisibleCharacters).lowercased()
         if host.hasPrefix("[") && host.hasSuffix("]") {
             host = String(host.dropFirst().dropLast())
@@ -172,14 +225,97 @@ struct SecureSubscriptionSource: SubscriptionSource {
         if let zone = host.firstIndex(of: "%") {
             host = String(host[..<zone])
         }
-        host = host.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return host.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+    }
+
+    /// Parse canonical and alternate IPv4 notations (1/2/3/4-part decimal, octal, hex)
+    /// using Darwin `inet_aton` and report whether the input was already canonical dotted-quad.
+    private static func parseIPv4Literal(_ host: String) -> (bytes: [UInt8], isCanonical: Bool)? {
+        guard !host.isEmpty,
+              host.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) || $0 == 120 || $0 == 46 }) else {
+            return nil
+        }
+        var addr = in_addr()
+        guard inet_aton(host, &addr) != 0 else {
+            return nil
+        }
+        let value = UInt32(bigEndian: addr.s_addr)
+        let bytes: [UInt8] = [
+            UInt8((value >> 24) & 0xff),
+            UInt8((value >> 16) & 0xff),
+            UInt8((value >> 8) & 0xff),
+            UInt8(value & 0xff)
+        ]
+        let canonical = "\(bytes[0]).\(bytes[1]).\(bytes[2]).\(bytes[3])"
+        return (bytes, host == canonical)
+    }
+
+    private static func isCanonicalIPLiteral(_ raw: String) -> Bool {
+        let host = normalizeHost(raw)
+        if let parsed = parseIPv4Literal(host) {
+            return parsed.isCanonical
+        }
+        return IPv6Address(host) != nil
+    }
+
+    private static func embeddedIPv4Addresses(in bytes: [UInt8]) -> [[UInt8]] {
+        guard bytes.count == 16 else { return [] }
+        // IPv4-mapped (::ffff:0:0/96)
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+            return [Array(bytes[12..<16])]
+        }
+        // IPv4-compatible (::/96)
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            return [Array(bytes[12..<16])]
+        }
+        // NAT64 well-known prefix (64:ff9b::/96)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b &&
+            bytes[4..<12].allSatisfy({ $0 == 0 }) {
+            return [Array(bytes[12..<16])]
+        }
+        // NAT64 local-use prefix (64:ff9b:1::/48)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b &&
+            bytes[4] == 0x00 && bytes[5] == 0x01 {
+            if bytes[8] == 0 && bytes[11..<16].allSatisfy({ $0 == 0 }) && !bytes[6..<11].allSatisfy({ $0 == 0 }) {
+                return [[bytes[6], bytes[7], bytes[9], bytes[10]]]
+            }
+            return [Array(bytes[12..<16])]
+        }
+        // 6to4 (2002::/16)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            return [Array(bytes[2..<6])]
+        }
+        return []
+    }
+
+    private static func isClashFakeIPv4(_ b: [UInt8]) -> Bool {
+        b.count == 4 && b[0] == 198 && (18...19).contains(b[1])
+    }
+
+    private static func isLoopbackOrLinkLocalIPv4(_ b: [UInt8]) -> Bool {
+        b.count != 4 || b[0] == 0 || b[0] == 127 || b[0] >= 224 || (b[0] == 169 && b[1] == 254)
+    }
+
+    private static func isBlockedIPv4(_ b: [UInt8], allowFakeIP: Bool = false) -> Bool {
+        guard b.count == 4 else { return true }
+        if allowFakeIP && isClashFakeIPv4(b) { return false }
+        if isClashFakeIPv4(b) { return true }
+        if b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 { return true }
+        if b[0] == 169 && b[1] == 254 { return true }
+        if b[0] == 172 && (16...31).contains(b[1]) { return true }
+        if b[0] == 192 && b[1] == 168 { return true }
+        if b[0] == 100 && (64...127).contains(b[1]) { return true }
+        return false
+    }
+
+    static func isLoopbackOrLinkLocal(_ raw: String) -> Bool {
+        let host = normalizeHost(raw)
         guard !host.isEmpty else { return true }
         if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
             return true
         }
-        if let v4 = IPv4Address(host) {
-            let b = Array(v4.rawValue)
-            return b.count != 4 || b[0] == 0 || b[0] == 127 || b[0] >= 224 || (b[0] == 169 && b[1] == 254)
+        if let parsed = parseIPv4Literal(host) {
+            return !parsed.isCanonical || isLoopbackOrLinkLocalIPv4(parsed.bytes)
         }
         if let v6 = IPv6Address(host) {
             let bytes = Array(v6.rawValue)
@@ -187,29 +323,32 @@ struct SecureSubscriptionSource: SubscriptionSource {
             if bytes.dropLast().allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true }
             if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return true }
             if bytes[0] == 0xff { return true }
-            if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
-                let b = Array(bytes[12..<16])
-                return b[0] == 0 || b[0] == 127 || b[0] >= 224 || (b[0] == 169 && b[1] == 254)
+            if embeddedIPv4Addresses(in: bytes).contains(where: { isLoopbackOrLinkLocalIPv4($0) }) {
+                return true
             }
         }
         return false
     }
 
     static func isBlockedHost(_ raw: String) -> Bool {
-        var host = raw.trimmingCharacters(in: invisibleCharacters).lowercased()
-        if host.hasPrefix("[") && host.hasSuffix("]") {
-            host = String(host.dropFirst().dropLast())
-        }
-        if let zone = host.firstIndex(of: "%") {
-            host = String(host[..<zone])
-        }
-        host = host.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        isBlockedAddress(raw, allowFakeIP: false)
+    }
+
+    /// Dedicated post-DNS policy for resolved remote addresses: blocks loopback,
+    /// link-local, RFC1918, CGNAT, and IPv6 ULA while explicitly exempting only
+    /// `198.18.0.0/15` (Clash TUN fake-ip) for TUN coexistence.
+    static func isBlockedResolvedAddress(_ raw: String) -> Bool {
+        isBlockedAddress(raw, allowFakeIP: true)
+    }
+
+    private static func isBlockedAddress(_ raw: String, allowFakeIP: Bool) -> Bool {
+        let host = normalizeHost(raw)
         guard !host.isEmpty else { return true }
         if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") {
             return true
         }
-        if let v4 = IPv4Address(host) {
-            return isBlockedIPv4(Array(v4.rawValue))
+        if let parsed = parseIPv4Literal(host) {
+            return !parsed.isCanonical || isBlockedIPv4(parsed.bytes, allowFakeIP: allowFakeIP)
         }
         if let v6 = IPv6Address(host) {
             let bytes = Array(v6.rawValue)
@@ -218,21 +357,109 @@ struct SecureSubscriptionSource: SubscriptionSource {
             if (bytes[0] & 0xfe) == 0xfc { return true }
             if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return true }
             if bytes[0] == 0xff { return true }
-            if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
-                return isBlockedIPv4(Array(bytes[12..<16]))
+            if embeddedIPv4Addresses(in: bytes).contains(where: { isBlockedIPv4($0, allowFakeIP: allowFakeIP) }) {
+                return true
             }
         }
         return false
     }
 
-    private static func isBlockedIPv4(_ b: [UInt8]) -> Bool {
-        guard b.count == 4 else { return true }
-        if b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 { return true }
-        if b[0] == 169 && b[1] == 254 { return true }
-        if b[0] == 172 && (16...31).contains(b[1]) { return true }
-        if b[0] == 192 && b[1] == 168 { return true }
-        if b[0] == 100 && (64...127).contains(b[1]) { return true }
-        return false
+    static func resolveAddresses(for host: String) throws -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_flags = AI_ADDRCONFIG
+
+        var result: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, nil, &hints, &result)
+        guard status == 0 else {
+            throw URLError(.cannotFindHost)
+        }
+        defer { freeaddrinfo(result) }
+
+        var addresses: [String] = []
+        var cursor = result
+        while let info = cursor {
+            if let sa = info.pointee.ai_addr {
+                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let nameStatus = getnameinfo(
+                    sa,
+                    info.pointee.ai_addrlen,
+                    &buffer,
+                    socklen_t(buffer.count),
+                    nil,
+                    0,
+                    NI_NUMERICHOST
+                )
+                if nameStatus == 0 {
+                    let text = String(decoding: buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                    if !text.isEmpty {
+                        addresses.append(text)
+                    }
+                }
+            }
+            cursor = info.pointee.ai_next
+        }
+        return addresses
+    }
+
+    static func hasSystemProxy(for url: URL) -> Bool {
+        let settings = NetworkPreferences.effective
+        if ProxyLease.automatic(settings) {
+            return true
+        }
+        let httpsEnabled = (settings["HTTPSEnable"] as? Int ?? 0) != 0 &&
+            !(settings["HTTPSProxy"] as? String ?? "").isEmpty
+        let socksEnabled = (settings["SOCKSEnable"] as? Int ?? 0) != 0 &&
+            !(settings["SOCKSProxy"] as? String ?? "").isEmpty
+        guard httpsEnabled || socksEnabled else {
+            return false
+        }
+        if let host = url.host?.lowercased(),
+           let exceptions = settings["ExceptionsList"] as? [String] {
+            for pattern in exceptions {
+                let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if trimmed.isEmpty { continue }
+                if trimmed == host { return false }
+                if trimmed.hasPrefix("*."), host.hasSuffix(String(trimmed.dropFirst())) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    static func validateResolvedHostSync(for url: URL, resolveHost: HostResolver) throws {
+        guard let host = url.host, !host.isEmpty, !isBlockedHost(host) else {
+            throw MeridianError.invalidURL
+        }
+        if isCanonicalIPLiteral(host) {
+            if isBlockedResolvedAddress(host) {
+                throw MeridianError.invalidURL
+            }
+            return
+        }
+        let addresses = try resolveHost(host)
+        guard !addresses.isEmpty else {
+            throw URLError(.cannotFindHost)
+        }
+        if addresses.contains(where: { isBlockedResolvedAddress($0) }) {
+            throw MeridianError.invalidURL
+        }
+    }
+
+    private func validateResolvedHost(for url: URL) async throws {
+        let resolver = resolveHost
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try Self.validateResolvedHostSync(for: url, resolveHost: resolver)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     static func parse(_ address: String) throws -> URL {
@@ -313,6 +540,9 @@ struct SecureSubscriptionSource: SubscriptionSource {
     }
 
     private func fetch(_ url: URL, direct: Bool) async throws -> RemoteDocument {
+        if direct || !hasProxy(url) {
+            try await validateResolvedHost(for: url)
+        }
         let config = URLSessionConfiguration.ephemeral
         if direct { config.connectionProxyDictionary = [:] }
         config.urlCache = nil
@@ -322,7 +552,12 @@ struct SecureSubscriptionSource: SubscriptionSource {
         config.waitsForConnectivity = false
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForResource = 35
-        let delegate = SubscriptionFetchDelegate(limit: ConfigBuilder.maximumBytes, direct: direct)
+        let delegate = SubscriptionFetchDelegate(
+            limit: ConfigBuilder.maximumBytes,
+            direct: direct,
+            resolveHost: resolveHost,
+            hasProxy: hasProxy
+        )
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url, timeoutInterval: 18)
