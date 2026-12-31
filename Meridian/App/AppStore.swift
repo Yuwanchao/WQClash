@@ -600,7 +600,10 @@ enum AppSheet: Identifiable {
 
 @Observable @MainActor final class Telemetry {
     var history = DemoData.history()
-    var links = DemoData.links
+    var links = DemoData.links {
+        didSet { hostGroups = HostFlowGroup.aggregate(links) }
+    }
+    private(set) var hostGroups: [HostFlowGroup] = HostFlowGroup.aggregate(DemoData.links)
     var logs = DemoData.logs
     var logRevision: UInt64 = 0
     var memory: Int64? = 58 * 1024 * 1024
