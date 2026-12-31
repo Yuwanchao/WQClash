@@ -265,4 +265,241 @@ struct NodePickerTests {
         #expect(arrange("香港", canRoute: false).isEmpty)
         #expect(arrange("refresh", canRoute: false) == ["refreshSub"])
     }
+
+    @Test func alternativesRankingParityAndLargeSubscriptionStability() throws {
+        let suite = UUID().uuidString
+        let preferences = try #require(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+
+        var history = NodeHistory(defaults: preferences)
+        var nodes = [FlightNode]()
+        nodes.reserveCapacity(500)
+        for i in 1...500 {
+            let latency: Int? = if i % 25 == 0 {
+                nil
+            } else {
+                20 + (i % 40) * 5
+            }
+            var item = node("US Node \(String(format: "%03d", i))", latency)
+            if i % 50 == 0 {
+                item.latency = nil
+                item.latencyFailed = true
+            }
+            if i == 420 {
+                item.exitLookupFailed = true
+            }
+            nodes.append(item)
+        }
+
+        let activeID = "US Node 001"
+        let retryID = "US Node 420"
+        let favoriteIDs = ["US Node 305", "US Node 110"]
+        for fav in favoriteIDs {
+            history.toggle(fav)
+        }
+        // Record 10 recent entries; recordSelection prepends so the last recorded is most recent.
+        let recordedOrder = [
+            "US Node 090", "US Node 080", "US Node 070", "US Node 060", "US Node 050",
+            "US Node 040", "US Node 030", "US Node 020", "US Node 010", "US Node 005"
+        ]
+        for id in recordedOrder {
+            history.recordSelection(id)
+        }
+        #expect(history.recent.count == 10)
+
+        let baseline = history.alternatives(in: nodes, active: activeID, region: .all, retry: retryID)
+        #expect(baseline.count == 499)
+        #expect(baseline[0].id == retryID)
+        // Favorites preserve original group order (110 appears before 305 in `nodes`).
+        #expect(baseline[1].id == "US Node 110")
+        #expect(baseline[2].id == "US Node 305")
+        // Next 10 are the recent entries in exact recency order.
+        #expect(Array(baseline[3..<13].map(\.id)) == Array(recordedOrder.reversed()))
+        // Remaining entries sort by latency ascending (group order for ties), nil latency, then failed latency.
+        let tail = Array(baseline[13...])
+        let firstNil = try #require(tail.firstIndex(where: { $0.latency == nil && !$0.latencyFailed }))
+        let firstFailed = try #require(tail.firstIndex(where: { $0.latencyFailed }))
+        #expect(firstNil < firstFailed)
+        for idx in 1..<firstNil {
+            let prev = try #require(tail[idx - 1].latency)
+            let curr = try #require(tail[idx].latency)
+            #expect(prev <= curr)
+            if prev == curr {
+                #expect(tail[idx - 1].id < tail[idx].id)
+            }
+        }
+        #expect(tail[firstFailed...].allSatisfy(\.latencyFailed))
+
+        // Repeat 200 times across 500 nodes to verify determinism and O(N log N) performance stability.
+        let expectedIDs = baseline.map(\.id)
+        for _ in 0..<200 {
+            let ranked = history.alternatives(in: nodes, active: activeID, region: .all, retry: retryID)
+            #expect(ranked.count == 499)
+            #expect(ranked.first?.id == retryID)
+            #expect(ranked.last?.id == expectedIDs.last)
+        }
+    }
+
+    @Test func splitRoleMapPrecedenceAndModeFiltering() {
+        let groups = [
+            FlightGroup("节点选择", selected: "n1", members: ["n1", "n2", "n3", "n4"]),
+            FlightGroup("GLOBAL", selected: "n1", members: ["n1", "n2", "n3", "n4"]),
+            FlightGroup("GitHub Dev", selected: "n1", members: ["n1", "n2"]),
+            FlightGroup("OpenAI", selected: "n1", members: ["n1", "n2"]),
+            FlightGroup("流媒体", selected: "n2", members: ["n1", "n2"]),
+            FlightGroup("Claude 专线", selected: "n3", members: ["n3"]),
+            FlightGroup("香港直出", selected: "n4", members: ["n4"]),
+            FlightGroup("未选分组", selected: nil, members: ["n1"])
+        ]
+
+        let ruleMap = SplitRoleBadge.map(groups: groups, primaryGroup: "节点选择", mode: .rule)
+        // First matching non-primary, non-GLOBAL group wins for n1 ("GitHub Dev" beats "OpenAI").
+        #expect(ruleMap["n1"] == SplitRoleBadge(label: "GitHub 分流执飞中", kind: .developer))
+        #expect(ruleMap["n2"] == SplitRoleBadge(label: "流媒体执飞中", kind: .media))
+        #expect(ruleMap["n3"] == SplitRoleBadge(label: "AI 专线分流执飞中", kind: .ai))
+        #expect(ruleMap["n4"] == SplitRoleBadge(label: "香港直出 分流中", kind: .general))
+        #expect(ruleMap.count == 4)
+
+        // Non-.rule modes return an empty map.
+        #expect(SplitRoleBadge.map(groups: groups, primaryGroup: "节点选择", mode: .global).isEmpty)
+        #expect(SplitRoleBadge.map(groups: groups, primaryGroup: "节点选择", mode: .direct).isEmpty)
+    }
+
+    @Test func derivedNodeCacheInvalidationAndReuse() throws {
+        let suite = UUID().uuidString
+        let preferences = try #require(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+
+        let cache = DerivedNodeCache()
+        var history = NodeHistory(defaults: preferences)
+        var nodes = [
+            node("🇺🇸 US 01", 80),
+            node("🇺🇸 US 02", 40),
+            node("🇯🇵 JP 01", 60)
+        ]
+        var groups = [
+            FlightGroup("节点选择", selected: "🇺🇸 US 01", members: ["🇺🇸 US 01", "🇺🇸 US 02", "🇯🇵 JP 01"]),
+            FlightGroup("AI 服务", selected: "🇯🇵 JP 01", members: ["🇺🇸 US 01", "🇯🇵 JP 01"])
+        ]
+        let demoCounts: [Region: Int] = [.all: 28, .us: 9, .jp: 8]
+        var primaryGroup = "节点选择"
+        var activeID: String? = "🇺🇸 US 01"
+        var region: Region = .all
+        var previousRouteID: String?
+        var demo = false
+        var sampleProfile = 0
+        var mode: RouteMode = .rule
+
+        // Steady-state reads across 60 simulated 1 Hz ticks must build the node index only once.
+        for _ in 0..<60 {
+            let pool = cache.pool(nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo)
+            let alts = cache.alternatives(
+                nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+                history: history, activeID: activeID, region: region, retryID: previousRouteID
+            )
+            let menuAlts = cache.menuAlternatives(
+                nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+                history: history, activeID: activeID, retryID: previousRouteID
+            )
+            let counts = cache.areaCounts(
+                nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+                sampleProfile: sampleProfile, demoCounts: demoCounts
+            )
+            let areas = cache.areas(
+                nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+                sampleProfile: sampleProfile, demoCounts: demoCounts
+            )
+            let roles = cache.splitRoles(groups: groups, primaryGroup: primaryGroup, mode: mode)
+            #expect(pool.count == 3)
+            #expect(alts.map(\.id) == ["🇺🇸 US 02", "🇯🇵 JP 01"])
+            #expect(menuAlts.map(\.id) == ["🇺🇸 US 02", "🇯🇵 JP 01"])
+            #expect(counts == [.all: 3, .us: 2, .jp: 1])
+            #expect(areas == [.all, .us, .jp])
+            #expect(roles["🇯🇵 JP 01"] == SplitRoleBadge(label: "AI 专线分流执飞中", kind: .ai))
+        }
+        #expect(cache.nodeIndexBuildCount == 1)
+
+        // 1. In-place latency mutation on `nodes[index]` invalidates node index & alternatives.
+        nodes[2].latency = 15
+        cache.invalidateNodes()
+        let afterPing = cache.alternatives(
+            nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+            history: history, activeID: activeID, region: region, retryID: previousRouteID
+        )
+        #expect(afterPing.map(\.id) == ["🇯🇵 JP 01", "🇺🇸 US 02"])
+        #expect(cache.nodeIndexBuildCount == 2)
+
+        // 2. In-place exit location mutation changing node region updates areaCounts & areas.
+        var measured = Quality(ip: "203.0.113.5", checkedAt: .now)
+        measured.exitCountryCode = "SG"
+        measured.exitPlace = NodeGeography.exit(city: "Singapore", code: "SG", latitude: nil, longitude: nil)
+        nodes[1].acceptExit(measured)
+        cache.invalidateNodes()
+        let afterExit = cache.areaCounts(
+            nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+            sampleProfile: sampleProfile, demoCounts: demoCounts
+        )
+        #expect(afterExit == [.all: 3, .us: 1, .sg: 1, .jp: 1])
+        #expect(cache.areas(
+            nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+            sampleProfile: sampleProfile, demoCounts: demoCounts
+        ) == [.all, .us, .sg, .jp])
+        #expect(cache.nodeIndexBuildCount == 3)
+
+        // 3. Region filter change updates alternatives without rebuilding node index or changing menuAlternatives.
+        region = .jp
+        cache.invalidateRegionAlternatives()
+        #expect(cache.alternatives(
+            nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+            history: history, activeID: activeID, region: region, retryID: previousRouteID
+        ).map(\.id) == ["🇯🇵 JP 01"])
+        #expect(cache.menuAlternatives(
+            nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+            history: history, activeID: activeID, retryID: previousRouteID
+        ).count == 2)
+        #expect(cache.nodeIndexBuildCount == 3)
+
+        // 4. Active node switch & favorite toggle update alternatives without rebuilding node index.
+        region = .all
+        cache.invalidateRegionAlternatives()
+        activeID = "🇯🇵 JP 01"
+        previousRouteID = "🇺🇸 US 01"
+        history.toggle("🇺🇸 US 01")
+        cache.invalidateAlternatives()
+        #expect(cache.alternatives(
+            nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+            history: history, activeID: activeID, region: region, retryID: previousRouteID
+        ).map(\.id) == ["🇺🇸 US 01", "🇺🇸 US 02"])
+        #expect(cache.nodeIndexBuildCount == 3)
+
+        // 5. Group & primaryGroup change updates pool and splitRoles without rebuilding node index.
+        groups[1].selected = "🇺🇸 US 02"
+        cache.invalidateGroups()
+        #expect(cache.splitRoles(groups: groups, primaryGroup: primaryGroup, mode: mode)["🇺🇸 US 02"]
+                == SplitRoleBadge(label: "AI 专线分流执飞中", kind: .ai))
+        primaryGroup = "AI 服务"
+        cache.invalidatePrimaryGroup()
+        #expect(cache.pool(nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo).map(\.id)
+                == ["🇺🇸 US 01", "🇯🇵 JP 01"])
+        #expect(cache.nodeIndexBuildCount == 3)
+
+        // 6. Demo source and sampleProfile switches update areaCounts cleanly.
+        demo = true
+        cache.invalidateSource()
+        #expect(cache.areaCounts(
+            nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+            sampleProfile: sampleProfile, demoCounts: demoCounts
+        ) == demoCounts)
+        sampleProfile = 1
+        cache.invalidateAreaCounts()
+        #expect(cache.areaCounts(
+            nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo,
+            sampleProfile: sampleProfile, demoCounts: demoCounts
+        ) == [.all: 12, .jp: 12])
+
+        // 7. Mode change invalidates splitRoles.
+        mode = .global
+        cache.invalidateSplitRoles()
+        #expect(cache.splitRoles(groups: groups, primaryGroup: primaryGroup, mode: mode).isEmpty)
+    }
 }
