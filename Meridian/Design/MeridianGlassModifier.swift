@@ -71,11 +71,13 @@ private struct MeridianPopoverModifier<PopoverContent: View>: ViewModifier {
 
 struct MeridianGlassModifier: ViewModifier {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var reduce
     let tier: GlassTier
     let cornerRadius: CGFloat
 
     private var dark: Bool { scheme == .dark }
+    private var increasedContrast: Bool { contrast == .increased }
     private var material: Material {
         switch tier {
         case .spatialSheet, .workspaceSheet: .ultraThinMaterial
@@ -140,7 +142,12 @@ struct MeridianGlassModifier: ViewModifier {
                         glassSurface(in: shape)
                     }
                 }
-                .overlay(shape.strokeBorder(P.hairline, lineWidth: dark ? 0.75 : 0.85))
+                .overlay(
+                    shape.strokeBorder(
+                        increasedContrast ? P.borderStrong : P.hairline,
+                        lineWidth: increasedContrast ? 1.1 : (dark ? 0.75 : 0.85)
+                    )
+                )
                 .overlay(shape.strokeBorder(rim, lineWidth: dark ? 0.65 : 0.95))
                 .shadow(
                     color: (dark ? Color.black : Color(rgb: 0x122038)).opacity(shadowOpacity),

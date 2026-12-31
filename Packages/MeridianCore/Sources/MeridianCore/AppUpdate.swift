@@ -355,12 +355,10 @@ private final class GitHubUpdateSessionDelegate: NSObject, URLSessionDataDelegat
     }
 
     private let allowLoopback: Bool
-    private let direct: Bool
     private let tasks = OSAllocatedUnfairLock(initialState: [Int: Entry]())
 
-    init(allowLoopback: Bool, direct: Bool) {
+    init(allowLoopback: Bool) {
         self.allowLoopback = allowLoopback
-        self.direct = direct
         super.init()
     }
 
@@ -523,12 +521,12 @@ private final class GitHubUpdateSessionDelegate: NSObject, URLSessionDataDelegat
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        guard direct && !allowLoopback else { return }
+        guard !allowLoopback else { return }
         let blocked = metrics.transactionMetrics.contains { metric in
             guard metric.resourceFetchType == .networkLoad,
                   !metric.isProxyConnection,
                   let remote = metric.remoteAddress else { return false }
-            return SecureSubscriptionSource.isLoopbackOrLinkLocal(remote)
+            return SecureSubscriptionSource.isBlockedResolvedAddress(remote)
         }
         if blocked {
             tasks.withLock { map in
@@ -573,16 +571,12 @@ public struct GitHubUpdateTransport: AppUpdateTransport {
         config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
 
-        let direct: Bool
         if let port = proxyPort, LocalEndpoint.allowed(port), let endpoint = NWEndpoint.Port(rawValue: port) {
             var proxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .ipv4(.loopback), port: endpoint))
             proxy.allowFailover = false
             config.proxyConfigurations = [proxy]
-            direct = false
-        } else {
-            direct = true
         }
-        let delegate = GitHubUpdateSessionDelegate(allowLoopback: allowLoopback, direct: direct)
+        let delegate = GitHubUpdateSessionDelegate(allowLoopback: allowLoopback)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         return (session, delegate)
     }

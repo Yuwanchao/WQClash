@@ -171,8 +171,11 @@ extension AppStore {
                         let nodeID = workQueue[nextIndex]
                         nextIndex += 1
                         group.addTask {
-                            let outcome = await Result {
-                                try await live.measureGroupExit(node: nodeID, slot: slot)
+                            let outcome: Result<Quality, Error>
+                            do {
+                                outcome = .success(try await live.measureGroupExit(node: nodeID, slot: slot))
+                            } catch {
+                                outcome = .failure(error)
                             }
                             return (slot, nodeID, outcome)
                         }

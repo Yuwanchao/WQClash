@@ -23,7 +23,10 @@ private struct FormFooter: View {
     let save: () -> Void
     var body: some View {
         HStack(spacing:10) {
-            if let error { Text(error).foregroundStyle(P.roseInk).lineLimit(3).fixedSize(horizontal:false,vertical:true) }
+            if let error {
+                Text(error).foregroundStyle(P.roseInk).lineLimit(3).fixedSize(horizontal:false,vertical:true)
+                    .announceStatus(error, priority: .alert)
+            }
             Spacer()
             if working { ProgressView().controlSize(.small) }
             Button("取消",action:cancel).buttonStyle(OutlineAction()).keyboardShortcut(.cancelAction)
@@ -217,7 +220,10 @@ struct SubscriptionLinkView: View {
                 if canSave { save() }
             }
             .disabled(working)
-            if let error { Text(error).font(.ui(12)).foregroundStyle(P.roseInk) }
+            if let error {
+                Text(error).font(.ui(12)).foregroundStyle(P.roseInk)
+                    .announceStatus(error, priority: .alert)
+            }
             FormFooter(working: working, action:"保存并更新",
                        enabled: canSave,
                        cancel: cancel, save:save)

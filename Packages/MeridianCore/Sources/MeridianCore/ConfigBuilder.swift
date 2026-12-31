@@ -15,6 +15,13 @@ public struct ProfileContent: Sendable, Equatable {
 
 public enum ConfigBuilder {
     static let maximumBytes = 12 * 1024 * 1024
+    @TaskLocal static var parseObserver: (@Sendable () -> Void)? = nil
+
+    struct Prepared {
+        let node: Node
+        let count: Int
+    }
+
     private static let allowed: Set<String> = [
         "proxies","proxy-groups","proxy-providers","rule-providers","rules","sub-rules",
         "mode","log-level","hosts","ipv6","unified-delay","tcp-concurrent","global-client-fingerprint",
@@ -22,6 +29,68 @@ public enum ConfigBuilder {
         "global-ua","geodata-mode","geodata-loader","geosite-matcher","routing-mark","sniffer",
         "etag-support"
     ]
+
+    private static let allowedHTTPProxyProviderFields: Set<String> = [
+        "interval", "proxy", "size-limit", "header", "health-check",
+        "override", "filter", "exclude-filter", "exclude-type", "dialer-proxy",
+        "additional-prefix", "additional-suffix", "expected-status"
+    ]
+    private static let allowedInlineProxyProviderFields: Set<String> = [
+        "payload", "health-check", "override", "filter",
+        "exclude-filter", "exclude-type", "dialer-proxy",
+        "additional-prefix", "additional-suffix"
+    ]
+    private static let allowedHTTPRuleProviderFields: Set<String> = [
+        "behavior", "format", "interval", "proxy", "size-limit", "header"
+    ]
+    private static let allowedInlineRuleProviderFields: Set<String> = [
+        "behavior", "format", "payload"
+    ]
+    private static let upgradableProbeEndpoints: Set<String> = [
+        "www.gstatic.com/generate_204",
+        "gstatic.com/generate_204",
+        "cp.cloudflare.com/generate_204",
+        "connectivitycheck.gstatic.com/generate_204",
+        "www.google.com/generate_204"
+    ]
+
+    private static func scalarKey(_ node: Node) -> String? {
+        node.scalar?.string
+    }
+
+    private static func stringKey(_ node: Node) -> String? {
+        guard case .scalar(let scalar) = node,
+              node.tag.rawValue == Tag.Name.str.rawValue else { return nil }
+        return scalar.string
+    }
+
+    private static func validateProbeURL(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: SecureSubscriptionSource.invisibleCharacters)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: \.isWhitespace),
+              !trimmed.contains("#"),
+              var components = URLComponents(string: trimmed, encodingInvalidCharacters: true),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              components.user == nil,
+              components.password == nil,
+              components.fragment == nil,
+              let host = components.host,
+              !host.isEmpty,
+              !SecureSubscriptionSource.isBlockedHost(host) else {
+            throw MeridianError.unsupportedProfile
+        }
+        if scheme == "http",
+           (components.port == nil || components.port == 80),
+           upgradableProbeEndpoints.contains("\(host.lowercased())\(components.path)") {
+            components.scheme = "https"
+            components.port = nil
+        }
+        guard let url = components.url else {
+            throw MeridianError.unsupportedProfile
+        }
+        return url.absoluteString
+    }
 
     private static func sanitize(_ node: Node, depth: Int, budget: inout Int) throws -> Node {
         guard depth < 48 else { throw MeridianError.invalidYAML }
@@ -39,7 +108,7 @@ public enum ConfigBuilder {
             var mergedPairs = [(Node, Node)]()
             var seenExplicit = Set<String>()
             for (k, v) in map {
-                if k.string == "<<" || k.tag.rawValue == Tag.Name.merge.rawValue {
+                if k.scalar?.string == "<<" || k.tag.rawValue == Tag.Name.merge.rawValue {
                     let cleanValue = try sanitize(v, depth: depth + 1, budget: &budget)
                     if let subMap = cleanValue.mapping {
                         for pair in subMap { mergedPairs.append(pair) }
@@ -53,8 +122,11 @@ public enum ConfigBuilder {
                     }
                 } else {
                     let cleanKey = try sanitize(k, depth: depth + 1, budget: &budget)
+                    guard let keyName = scalarKey(cleanKey) else { throw MeridianError.invalidYAML }
+                    guard seenExplicit.insert(keyName.lowercased()).inserted else {
+                        throw MeridianError.invalidYAML
+                    }
                     let cleanVal = try sanitize(v, depth: depth + 1, budget: &budget)
-                    if let keyName = cleanKey.string { seenExplicit.insert(keyName) }
                     explicit.append((cleanKey, cleanVal))
                 }
             }
@@ -62,9 +134,8 @@ public enum ConfigBuilder {
                 var inherited = [(Node, Node)]()
                 var seenInherited = seenExplicit
                 for (mk, mv) in mergedPairs {
-                    if let name = mk.string {
-                        guard seenInherited.insert(name).inserted else { continue }
-                    }
+                    guard let name = scalarKey(mk) else { throw MeridianError.invalidYAML }
+                    guard seenInherited.insert(name.lowercased()).inserted else { continue }
                     inherited.append((mk, mv))
                 }
                 return Node(inherited + explicit)
@@ -76,15 +147,14 @@ public enum ConfigBuilder {
     }
 
     private static func parse(_ text: String) throws -> Node {
+        parseObserver?()
         guard text.utf8.count <= maximumBytes else { throw MeridianError.oversized }
         var yaml = try SecureSubscriptionSource.decodePayload(text)
         if yaml.first == "\u{feff}" { yaml.removeFirst() }
         guard yaml.utf8.count <= maximumBytes else { throw MeridianError.oversized }
-        guard let result = try? Yams.compose(yaml: yaml), let map = result.mapping else {
+        guard let result = try? Yams.compose(yaml: yaml), result.mapping != nil else {
             throw MeridianError.invalidYAML
         }
-        let keys = map.compactMap { $0.key.string?.lowercased() }
-        guard Set(keys).count == map.count else { throw MeridianError.invalidYAML }
         var budget = 0
         return try sanitize(result, depth: 0, budget: &budget)
     }
@@ -122,13 +192,86 @@ public enum ConfigBuilder {
 
     private static func merge(_ base: Node, with overlay: Node, depth: Int = 0) throws -> Node {
         guard depth < 48 else { throw MeridianError.invalidOverride }
-        guard var old = base.mapping, let next = overlay.mapping else { return overlay }
-        for (key, value) in next {
-            if let previous = old[key] {
-                old[key] = try merge(previous, with: value, depth: depth+1)
-            } else { old[key] = value }
+        guard let old = base.mapping, let next = overlay.mapping else { return overlay }
+        var pairs = [(Node, Node)]()
+        var indexByLower = [String: Int]()
+        for (key, value) in old {
+            guard let name = scalarKey(key) else { throw MeridianError.invalidYAML }
+            let lower = name.lowercased()
+            guard indexByLower[lower] == nil else { throw MeridianError.invalidYAML }
+            indexByLower[lower] = pairs.count
+            pairs.append((key, value))
         }
-        return .mapping(old)
+        var seenOverlay = Set<String>()
+        for (key, value) in next {
+            guard let name = scalarKey(key) else { throw MeridianError.invalidOverride }
+            let lower = name.lowercased()
+            guard seenOverlay.insert(lower).inserted else { throw MeridianError.invalidOverride }
+            if let index = indexByLower[lower] {
+                let existing = pairs[index]
+                guard let existingName = scalarKey(existing.0), existingName == name else {
+                    throw MeridianError.invalidOverride
+                }
+                pairs[index] = (existing.0, try merge(existing.1, with: value, depth: depth + 1))
+            } else {
+                indexByLower[lower] = pairs.count
+                pairs.append((key, value))
+            }
+        }
+        return Node(pairs)
+    }
+
+    private static func rebuildProvider(_ node: Node, kind: String, offset: Int) throws -> Node {
+        guard let mapping = node.mapping else { throw MeridianError.unsupportedProfile }
+        var normalized = [String: Node]()
+        var orderedKeys = [String]()
+        for (rawKey, value) in mapping {
+            guard let name = stringKey(rawKey) else { throw MeridianError.invalidYAML }
+            let lower = name.lowercased()
+            guard normalized[lower] == nil else { throw MeridianError.invalidYAML }
+            normalized[lower] = value
+            orderedKeys.append(lower)
+        }
+        guard let type = normalized["type"]?.string?.lowercased(),
+              type == "http" || type == "inline" else {
+            throw MeridianError.unsupportedProfile
+        }
+        if var healthCheck = normalized["health-check"] {
+            guard healthCheck.mapping != nil else { throw MeridianError.unsupportedProfile }
+            if let urlNode = healthCheck["url"] {
+                guard let rawURL = urlNode.string else { throw MeridianError.unsupportedProfile }
+                healthCheck["url"] = Node(try validateProbeURL(rawURL))
+                normalized["health-check"] = healthCheck
+            }
+        }
+        let allowedFields: Set<String>
+        if kind == "proxy-providers" {
+            allowedFields = type == "http"
+                ? allowedHTTPProxyProviderFields
+                : allowedInlineProxyProviderFields
+        } else {
+            allowedFields = type == "http"
+                ? allowedHTTPRuleProviderFields
+                : allowedInlineRuleProviderFields
+        }
+        var pairs: [(Node, Node)] = [(Node("type"), Node(type))]
+        if type == "http" {
+            guard let urlNode = normalized["url"],
+                  let url = urlNode.string,
+                  let parsedURL = try? SecureSubscriptionSource.parse(url) else {
+                throw MeridianError.unsupportedProfile
+            }
+            pairs.append((Node("url"), Node(parsedURL.absoluteString)))
+            pairs.append((Node("path"), Node("./providers/\(kind)-\(offset).yaml")))
+        } else if normalized["path"] != nil {
+            throw MeridianError.unsupportedProfile
+        }
+        for key in orderedKeys where allowedFields.contains(key) {
+            if let value = normalized[key] {
+                pairs.append((Node(key), value))
+            }
+        }
+        return .mapping(Node.Mapping(pairs))
     }
 
     /// Build a new top-level mapping rather than mutating untrusted listener settings.
@@ -146,23 +289,26 @@ public enum ConfigBuilder {
         for kind in ["proxy-providers","rule-providers"] {
             guard let existing = result[kind] else { continue }
             guard let entries = existing.mapping else { throw MeridianError.invalidSubscription }
-            var restricted = [(Node,Node)]()
+            var restricted = [(Node, Node)]()
             for (offset, pair) in entries.enumerated() {
-                var provider = pair.value
-                guard let type = provider["type"]?.string?.lowercased(), type == "http" || type == "inline" else {
-                    throw MeridianError.unsupportedProfile
-                }
-                if type == "http" {
-                    guard let url = provider["url"]?.string, let components = URLComponents(string:url),
-                          components.scheme?.lowercased() == "https",
-                          let host = components.host, !SecureSubscriptionSource.isBlockedHost(host) else {
-                        throw MeridianError.unsupportedProfile
-                    }
-                    provider["path"] = Node("./providers/\(kind)-\(offset).yaml")
-                } else if provider["path"] != nil { throw MeridianError.unsupportedProfile }
-                restricted.append((pair.key,provider))
+                let provider = try rebuildProvider(pair.value, kind: kind, offset: offset)
+                restricted.append((pair.key, provider))
             }
             result[kind] = Node(restricted)
+        }
+        if let existingGroups = result["proxy-groups"] {
+            guard let groupSequence = existingGroups.sequence else { throw MeridianError.invalidSubscription }
+            var sanitizedGroups: [Node] = []
+            sanitizedGroups.reserveCapacity(groupSequence.count)
+            for var group in groupSequence {
+                guard group.mapping != nil else { throw MeridianError.invalidSubscription }
+                if let urlNode = group["url"] {
+                    guard let rawURL = urlNode.string else { throw MeridianError.unsupportedProfile }
+                    group["url"] = Node(try validateProbeURL(rawURL))
+                }
+                sanitizedGroups.append(group)
+            }
+            result["proxy-groups"] = Node(sanitizedGroups)
         }
         // A node-only subscription needs a selector and a default route.
         if result["proxy-groups"]?.sequence?.isEmpty != false {
@@ -180,9 +326,13 @@ public enum ConfigBuilder {
         return result
     }
 
-    static func count(_ profile: ProfileContent) throws -> Int {
+    static func prepare(_ profile: ProfileContent) throws -> Prepared {
         let node = try merged(profile)
-        return node["proxies"]?.sequence?.count ?? 0
+        return Prepared(node: node, count: node["proxies"]?.sequence?.count ?? 0)
+    }
+
+    static func count(_ profile: ProfileContent) throws -> Int {
+        try prepare(profile).count
     }
 
     static func build(profile: ProfileContent, mixedPort: UInt16, controller: UInt16, secret: String,
@@ -190,7 +340,17 @@ public enum ConfigBuilder {
                       exitChannels: [ExitChannel] = []) throws -> String {
         guard LocalEndpoint.allowed(mixedPort), LocalEndpoint.allowed(controller), controller != mixedPort,
               !secret.isEmpty else { throw MeridianError.unsafeConfiguration }
-        var node = try merged(profile)
+        let prepared = try prepare(profile)
+        return try build(prepared: prepared, mixedPort: mixedPort, controller: controller, secret: secret,
+                         mode: mode, exitChannel: exitChannel, exitChannels: exitChannels)
+    }
+
+    static func build(prepared: Prepared, mixedPort: UInt16, controller: UInt16, secret: String,
+                      mode: RouteMode? = nil, exitChannel: ExitChannel? = nil,
+                      exitChannels: [ExitChannel] = []) throws -> String {
+        guard LocalEndpoint.allowed(mixedPort), LocalEndpoint.allowed(controller), controller != mixedPort,
+              !secret.isEmpty else { throw MeridianError.unsafeConfiguration }
+        var node = prepared.node
         let allChannels = exitChannels.isEmpty ? (exitChannel.map { [$0] } ?? []) : exitChannels
         if !allChannels.isEmpty {
             var usedPorts: Set<UInt16> = [mixedPort, controller]

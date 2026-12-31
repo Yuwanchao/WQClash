@@ -105,20 +105,43 @@ public struct FlowReducer: Sendable {
 
 public struct LiveLog: Decodable, Sendable {
     public let type: String
-    private let payload: String
+    public let sanitized: String
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case payload
+    }
+
     private static let redactions: [(NSRegularExpression, String)] = [
         (try! NSRegularExpression(pattern: #"(?i)\b[a-z][a-z0-9+.-]*://\S+"#), "[链接]"),
         (try! NSRegularExpression(pattern: #"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b"#), "[IP]"),
         (try! NSRegularExpression(pattern: #"(?i)(?:[a-f0-9]{0,4}:){3,}[a-f0-9:]+"#), "[IP]"),
         (try! NSRegularExpression(pattern: #"(?i)(secret|bearer|token|password|uuid|authorization)[\s:=]+[^\s,]+"#), "[凭据]")
     ]
-    public var sanitized: String {
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try container.decode(String.self, forKey: .type)
+        let payload = try container.decode(String.self, forKey: .payload)
+        self.sanitized = Self.redact(payload)
+    }
+
+    public init(type: String, payload: String) {
+        self.type = type
+        self.sanitized = Self.redact(payload)
+    }
+
+    public static func redact(_ payload: String) -> String {
         var result = payload
         for (regex, replacement) in Self.redactions {
             let range = NSRange(location: 0, length: result.utf16.count)
             result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: replacement)
         }
         return result
+    }
+
+    public var normalizedLevel: String {
+        type == "warning" ? "WARN" : type
     }
 }
 

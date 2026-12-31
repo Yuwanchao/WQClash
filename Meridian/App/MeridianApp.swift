@@ -407,6 +407,7 @@ struct ProxyWarningBar: View {
         .padding(.horizontal, compact ? 9 : 12).padding(.vertical, compact ? 10 : 6)
         .washed(.coral, radius: 12).help(reason.hint)
         .accessibilityElement(children: .contain).accessibilityIdentifier("proxy.warning")
+        .announceStatus("\(reason.title)。\(reason.hint)", priority: .alert)
     }
 
     private var title: some View {

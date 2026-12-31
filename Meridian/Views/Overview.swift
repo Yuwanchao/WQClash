@@ -128,6 +128,13 @@ private struct UnlocatedExitBanner: View {
     let store: AppStore
     let node: FlightNode
 
+    private var statusAnnouncement: String {
+        if store.locationFailed {
+            return "\(node.displayTitle)，未取得出口 IP"
+        }
+        return "\(node.displayTitle)，\(store.exitStatus)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
@@ -157,6 +164,7 @@ private struct UnlocatedExitBanner: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .meridianGlass(.spatialSheet, cornerRadius: 14)
         .accessibilityIdentifier("map.routes.pending")
+        .announceStatus(statusAnnouncement, priority: .status)
     }
 }
 

@@ -571,6 +571,7 @@ private struct MiniWaveSparkline: View {
             }
         }
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

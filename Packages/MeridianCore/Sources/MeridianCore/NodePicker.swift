@@ -156,3 +156,66 @@ public struct NodeFilter: Hashable {
         hideFailed = false
     }
 }
+
+public enum SpotlightRanking {
+    public static let emptyQueryPinnedNodeLimit = 6
+
+    public static func rankedNodes(
+        in pool: [FlightNode],
+        favorites: Set<String>,
+        recent: [String],
+        activeID: String?
+    ) -> [FlightNode] {
+        let recentRank = Dictionary(
+            recent.enumerated().map { ($1, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        func tier(_ node: FlightNode) -> (Int, Int) {
+            if favorites.contains(node.id) { return (0, node.latency ?? Int.max - 1) }
+            if let r = recentRank[node.id] { return (1, r) }
+            if node.id == activeID { return (2, 0) }
+            if node.latencyFailed { return (4, Int.max) }
+            return (3, node.latency ?? Int.max - 1)
+        }
+        return pool.filter { !$0.isInformational }.sorted { a, b in
+            let ta = tier(a), tb = tier(b)
+            return ta.0 != tb.0 ? ta.0 < tb.0 : ta.1 < tb.1
+        }
+    }
+
+    public static func filteredNodes(
+        in pool: [FlightNode],
+        query: String,
+        canRoute: Bool,
+        favorites: Set<String>,
+        recent: [String],
+        activeID: String?,
+        index: NodeSearchIndex
+    ) -> [FlightNode] {
+        guard canRoute else { return [] }
+        let ranked = rankedNodes(in: pool, favorites: favorites, recent: recent, activeID: activeID)
+        let tokens = NodeSearchIndex.tokens(query)
+        guard !tokens.isEmpty else { return ranked }
+        return ranked.filter { index.matches($0, tokens: tokens) }
+    }
+
+    public static func arrange<Option>(
+        query: String,
+        leadingCommands: [Option],
+        nodeOptions: [Option],
+        trailingCommands: [Option],
+        matchesCommand: (Option, [String]) -> Bool
+    ) -> [Option] {
+        let trimmed = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            let pinnedCount = min(emptyQueryPinnedNodeLimit, nodeOptions.count)
+            return leadingCommands
+                + Array(nodeOptions.prefix(pinnedCount))
+                + trailingCommands
+                + Array(nodeOptions.dropFirst(pinnedCount))
+        }
+        let tokens = NodeSearchIndex.tokens(query)
+        let filteredCommands = (leadingCommands + trailingCommands).filter { matchesCommand($0, tokens) }
+        return nodeOptions + filteredCommands
+    }
+}

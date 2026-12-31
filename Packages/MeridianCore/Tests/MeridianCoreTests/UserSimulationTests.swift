@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 import Testing
 import Yams
 @testable import MeridianCore
@@ -707,6 +708,89 @@ struct UserSimulationTests {
         )
         #expect(flow.displayChain == "台湾彰化 · GCP HY2")
         #expect(!flow.displayChain.unicodeScalars.contains { (0x1F1E6...0x1F1FF).contains($0.value) })
+    }
+
+    @Test func round24_canonicalizeIPLiteralsAndEmbeddedIPv4IPv6Prefixes() throws {
+        let alternateIPv4AndIPv6 = [
+            "https://127.1/sub",
+            "https://2130706433/sub",
+            "https://0x7f000001/sub",
+            "https://0177.0.0.1/sub",
+            "https://0x088869c5/sub",
+            "https://134744072/sub",
+            "https://[::127.0.0.1]/sub",
+            "https://[64:ff9b::127.0.0.1]/sub",
+            "https://[64:ff9b:1::127.0.0.1]/sub",
+            "https://[2002:7f00:0001::1]/sub"
+        ]
+        for url in alternateIPv4AndIPv6 {
+            #expect(throws: MeridianError.invalidURL) {
+                _ = try SecureSubscriptionSource.parse(url)
+            }
+        }
+        #expect(try SecureSubscriptionSource.parse("https://8.136.105.197/sub").host == "8.136.105.197")
+
+        for address in ["127.0.0.1", "169.254.169.254", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "fc00::1", "64:ff9b::127.0.0.1"] {
+            let delegate = SubscriptionFetchDelegate(limit: ConfigBuilder.maximumBytes, direct: false)
+            delegate.recordTransactionSummaries([
+                NetworkTransactionSummary(resourceFetchType: .networkLoad, isProxyConnection: false, remoteAddress: address)
+            ])
+            #expect(delegate.recordedFailure == .invalidURL)
+        }
+
+        // Clash TUN fake-ip (198.18.0.0/15) and public IPv4 remain allowed
+        for allowed in ["198.18.0.5", "198.19.255.1", "8.136.105.197"] {
+            let delegate = SubscriptionFetchDelegate(limit: ConfigBuilder.maximumBytes, direct: false)
+            delegate.recordTransactionSummaries([
+                NetworkTransactionSummary(resourceFetchType: .networkLoad, isProxyConnection: false, remoteAddress: allowed)
+            ])
+            #expect(delegate.recordedFailure == nil)
+        }
+    }
+
+    @Test func round25_preConnectionDNSPreventsLoopbackConnection() async throws {
+        let localhostAddresses = try SecureSubscriptionSource.resolveAddresses(for: "localhost")
+        #expect(!localhostAddresses.isEmpty)
+        #expect(localhostAddresses.allSatisfy { SecureSubscriptionSource.isBlockedResolvedAddress($0) })
+
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: parameters)
+        defer { listener.cancel() }
+
+        let accepted = LockedBox(0)
+        let readyPort = AsyncStream<UInt16?>.makeStream()
+        listener.stateUpdateHandler = { [weak listener] state in
+            switch state {
+            case .ready: readyPort.continuation.yield(listener?.port?.rawValue)
+            case .failed, .cancelled: readyPort.continuation.yield(nil)
+            default: return
+            }
+            readyPort.continuation.finish()
+        }
+        listener.newConnectionHandler = { conn in
+            accepted.withLock { $0 += 1 }
+            conn.cancel()
+        }
+        listener.start(queue: .global(qos: .utility))
+
+        var boundPort: UInt16?
+        for await port in readyPort.stream {
+            boundPort = port
+            break
+        }
+        let port = try #require(boundPort)
+
+        let source = SecureSubscriptionSource(
+            resolveHost: { _ in ["127.0.0.1"] },
+            hasProxy: { _ in false }
+        )
+        let target = try #require(URL(string: "https://rebind.example.test:\(port)/sub"))
+        await #expect(throws: MeridianError.invalidURL) {
+            _ = try await source.download(target)
+        }
+        #expect(accepted.withLock { $0 } == 0)
     }
 }
 

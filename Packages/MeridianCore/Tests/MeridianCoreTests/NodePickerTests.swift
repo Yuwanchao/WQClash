@@ -177,4 +177,92 @@ struct NodePickerTests {
         CorePreference.save(nil,defaults:preferences)
         #expect(target([a,b]) == nil && CorePreference.lastProfile(in:[a,b],defaults:preferences) == b)
     }
+
+    @Test func spotlightRankingPreservesExactTiersPinningAndQueryFiltering() {
+        var failed = node("日本大阪 09")
+        failed.latencyFailed = true
+        var favoriteFailed = node("香港专线 01")
+        favoriteFailed.latencyFailed = true
+        let info = node("剩余流量：50 GB")
+        #expect(info.isInformational)
+
+        let pool = [
+            info,
+            failed,
+            node("新加坡 04"),
+            node("美国圣何塞 03", 120),
+            node("日本东京 02", 45),
+            node("美国洛杉矶 01", 45),
+            node("台湾台北 05", 30),
+            node("德国法兰克福 06", 180),
+            node("英国伦敦 07", 210),
+            node("香港家宽 02", 25),
+            favoriteFailed
+        ]
+        let favorites: Set<String> = ["香港家宽 02", "香港专线 01"]
+        let recent = ["英国伦敦 07", "德国法兰克福 06", "英国伦敦 07", "香港家宽 02"]
+        let activeID = "台湾台北 05"
+
+        let ranked = SpotlightRanking.rankedNodes(
+            in: pool,
+            favorites: favorites,
+            recent: recent,
+            activeID: activeID
+        )
+        #expect(ranked.map(\.id) == [
+            "香港家宽 02",
+            "香港专线 01",
+            "英国伦敦 07",
+            "德国法兰克福 06",
+            "台湾台北 05",
+            "日本东京 02",
+            "美国洛杉矶 01",
+            "美国圣何塞 03",
+            "新加坡 04",
+            "日本大阪 09"
+        ])
+
+        struct Row: Equatable {
+            let id: String
+            let text: String
+        }
+        let leading = [Row(id: "smart", text: "智能规划 best"), Row(id: "refreshSub", text: "更新订阅 refresh")]
+        let trailing = [Row(id: "theme", text: "主题切换 dark theme"), Row(id: "prefs", text: "设置 settings 日本")]
+        let index = NodeSearchIndex()
+
+        func arrange(_ query: String, canRoute: Bool = true) -> [String] {
+            let matchedNodes = SpotlightRanking.filteredNodes(
+                in: pool,
+                query: query,
+                canRoute: canRoute,
+                favorites: favorites,
+                recent: recent,
+                activeID: activeID,
+                index: index
+            ).map { Row(id: "node/" + $0.id, text: $0.name) }
+            return SpotlightRanking.arrange(
+                query: query,
+                leadingCommands: leading,
+                nodeOptions: matchedNodes,
+                trailingCommands: trailing
+            ) { row, tokens in
+                tokens.allSatisfy { row.text.localizedCaseInsensitiveContains($0) }
+            }.map(\.id)
+        }
+
+        let expectedEmpty = [
+            "smart", "refreshSub",
+            "node/香港家宽 02", "node/香港专线 01", "node/英国伦敦 07",
+            "node/德国法兰克福 06", "node/台湾台北 05", "node/日本东京 02",
+            "theme", "prefs",
+            "node/美国洛杉矶 01", "node/美国圣何塞 03", "node/新加坡 04", "node/日本大阪 09"
+        ]
+        #expect(arrange("") == expectedEmpty)
+        #expect(arrange("   ") == expectedEmpty)
+        #expect(arrange("香港") == ["node/香港家宽 02", "node/香港专线 01"])
+        #expect(arrange("日本") == ["node/日本东京 02", "node/日本大阪 09", "prefs"])
+        #expect(arrange("theme") == ["theme"])
+        #expect(arrange("香港", canRoute: false).isEmpty)
+        #expect(arrange("refresh", canRoute: false) == ["refreshSub"])
+    }
 }

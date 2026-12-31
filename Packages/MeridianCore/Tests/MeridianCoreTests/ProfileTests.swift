@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Testing
 import Yams
 @testable import MeridianCore
@@ -259,5 +260,101 @@ struct ProfileTests {
             #expect(throws:MeridianError.invalidURL) { _ = try SecureSubscriptionSource.parse(value) }
         }
         #expect(try SecureSubscriptionSource.parse(" https://example.test/a?key=one%20two ").host == "example.test")
+    }
+
+    @Test func preparedBuildParsesYAMLOnceAndMatchesProfileBuild() async throws {
+        let overlay = """
+        mode: global
+        hosts:
+          example2.test: 127.0.0.2
+        rules:
+          - DOMAIN-SUFFIX,example.test,DIRECT
+          - MATCH,节点选择
+        """
+        let profile = ProfileContent(yaml: Self.sample, overrides: overlay)
+        let prepared = try ConfigBuilder.prepare(profile)
+        #expect(prepared.count == 2)
+
+        let direct = try ConfigBuilder.build(profile: profile, mixedPort: 7907, controller: 55916, secret: "private")
+        let fromPrepared = try ConfigBuilder.build(prepared: prepared, mixedPort: 7907, controller: 55916, secret: "private")
+        #expect(fromPrepared == direct)
+
+        let invalidProfile = ProfileContent(yaml: "proxies: [")
+        let parseCount = OSAllocatedUnfairLock(initialState: 0)
+        ConfigBuilder.$parseObserver.withValue({ parseCount.withLock { $0 += 1 } }) {
+            #expect(throws: MeridianError.unsafeConfiguration) {
+                _ = try ConfigBuilder.build(profile: invalidProfile, mixedPort: 0, controller: 55916, secret: "private")
+            }
+        }
+        #expect(parseCount.withLock { $0 } == 0)
+
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: TestSource())
+        let record = try await ConfigBuilder.$parseObserver.withValue({ parseCount.withLock { $0 += 1 } }) {
+            try await vault.addLocal(name: "单次解析", yaml: Self.sample)
+        }
+        #expect(record.count == 2)
+        #expect(parseCount.withLock { $0 } == 1)
+    }
+
+    @Test func providerKeyUniquenessAllowlistAndProbeSSRFHardening() throws {
+        let inlineProxyWithCapitalPath = ProfileContent(yaml: """
+        proxy-providers:
+          evil:
+            type: inline
+            Path: ../../canary.yaml
+            payload:
+              - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+        """)
+        #expect(throws: MeridianError.unsupportedProfile) {
+            _ = try ConfigBuilder.build(profile: inlineProxyWithCapitalPath, mixedPort: 7907, controller: 55920, secret: "s")
+        }
+
+        let duplicateCaseKeys = ProfileContent(yaml: """
+        proxy-providers:
+          evil:
+            type: http
+            url: https://cdn.example.test/sub.yaml
+            path: ./safe.yaml
+            Path: ../../canary.yaml
+        """)
+        #expect(throws: MeridianError.invalidYAML) {
+            _ = try ConfigBuilder.build(profile: duplicateCaseKeys, mixedPort: 7907, controller: 55920, secret: "s")
+        }
+
+        let capitalHTTP = ProfileContent(yaml: """
+        proxy-providers:
+          remote:
+            Type: http
+            URL: https://cdn.example.test/nodes.yaml
+            Path: ../../canary.yaml
+            unlisted-field: dropped
+            health-check:
+              enable: true
+              url: http://www.gstatic.com/generate_204
+        proxy-groups:
+          - { name: Auto, type: url-test, use: [remote], url: http://cp.cloudflare.com/generate_204, interval: 300 }
+        """)
+        let normalizedBuilt = try ConfigBuilder.build(profile: capitalHTTP, mixedPort: 7907, controller: 55920, secret: "s")
+        #expect(!normalizedBuilt.contains("Path:"))
+        #expect(!normalizedBuilt.contains("canary.yaml"))
+        #expect(!normalizedBuilt.contains("unlisted-field"))
+        let tree = try #require(try Yams.compose(yaml: normalizedBuilt))
+        #expect(tree["proxy-providers"]?["remote"]?["path"]?.string == "./providers/proxy-providers-0.yaml")
+        #expect(tree["proxy-providers"]?["remote"]?["health-check"]?["url"]?.string == "https://www.gstatic.com/generate_204")
+        #expect(tree["proxy-groups"]?.sequence?.first?["url"]?.string == "https://cp.cloudflare.com/generate_204")
+
+        for badProbe in ["http://127.0.0.1:8080/check", "https://192.168.1.1/check", "https://169.254.169.254/latest/meta-data"] {
+            let groupProbe = ProfileContent(yaml: """
+            proxies:
+              - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+            proxy-groups:
+              - { name: Auto, type: url-test, proxies: [A], url: "\(badProbe)", interval: 300 }
+            """)
+            #expect(throws: MeridianError.unsupportedProfile) {
+                _ = try ConfigBuilder.count(groupProbe)
+            }
+        }
     }
 }
