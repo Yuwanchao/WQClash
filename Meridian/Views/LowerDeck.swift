@@ -335,8 +335,8 @@ struct JewelTelemetryCapsule: View {
         let slotsWidth: CGFloat = compact ? 202 : 318
         let recentWave = Array(store.telemetry.history.points.suffix(32))
         let slots = (links.isEmpty && slotNames.isEmpty) ? [] : fixedSlots
-        let telemetryAccessibilityLabel: String = {
-            var parts = ["实时速率，下载 \(down.0) \(downUnit)，上传 \(upText)"]
+        let telemetryAccessibilityValue: String = {
+            var parts = ["下载 \(down.0) \(downUnit)，上传 \(upText)"]
             if !store.proxyEnabled {
                 parts.append("代理已暂停")
             } else if links.isEmpty && slotNames.isEmpty {
@@ -499,12 +499,13 @@ struct JewelTelemetryCapsule: View {
         .onChange(of: store.activeID) { _, _ in refreshSlots(force: true) }
         .onChange(of: store.proxyEnabled) { _, _ in refreshSlots(force: true) }
         .onChange(of: store.telemetry.history.points.last?.time) { _, _ in refreshSlots(force: false) }
-        .meridianCompositeTrigger(
-            label: telemetryAccessibilityLabel,
-            value: expanded ? "详情已展开" : "详情已收起",
+        .popoverTriggerAccessibility(
+            label: "实时速率",
+            expanded: expanded,
             hint: expanded ? "点击收起吞吐波形与活跃域名流向" : "点击展开 10m/30m/1h 吞吐波形与活跃域名流向",
-            help: "点击展开 10m/30m/1h 吞吐波形与活跃域名流向"
+            valuePrefix: telemetryAccessibilityValue
         )
+        .help("点击展开 10m/30m/1h 吞吐波形与活跃域名流向")
         .accessibilityIdentifier("overview.telemetryCapsule")
         .meridianPopover(isPresented: $expanded, arrowEdge: .top, scheme: store.theme.scheme) {
             TelemetryDetailPopover(store: store) {
@@ -571,6 +572,7 @@ private struct MiniWaveSparkline: View {
             }
         }
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

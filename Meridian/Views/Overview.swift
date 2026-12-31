@@ -737,12 +737,12 @@ private struct BoardingPassCard: View {
                     .buttonStyle(SoftPress())
                     .focusable(false)
                     .focusEffectDisabled()
-                    .meridianCompositeTrigger(
+                    .popoverTriggerAccessibility(
                         label: purityAccessibilityLabel,
-                        value: showPurityPopover ? "已展开" : "已收起",
-                        hint: showPurityPopover ? "关闭出口纯度与三方定位详情" : "查看 IPPure 与 Net.Coffee 双表盘纯度及三方定位来源",
-                        help: "查看 IPPure + Net.Coffee 双表盘纯度与三方定位来源"
+                        expanded: showPurityPopover,
+                        hint: showPurityPopover ? "关闭出口纯度与三方定位详情" : "查看 IPPure 与 Net.Coffee 双表盘纯度及三方定位来源"
                     )
+                    .help("查看 IPPure + Net.Coffee 双表盘纯度与三方定位来源")
                     .accessibilityIdentifier("overview.purityTrigger")
 
                     Spacer(minLength: 2)

@@ -266,17 +266,6 @@ struct NodesPage: View {
     }
 }
 
-struct FilterStyle: ButtonStyle {
-    let selected: Bool
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.ui(12,.medium)).foregroundStyle(selected ? Color.white : P.inkSecondary)
-            .lineLimit(1).padding(.horizontal, 12).frame(height: 30)
-            .background(selected ? P.sky : P.recessed, in: Capsule())
-            .contentShape(Capsule()).opacity(configuration.isPressed ? 0.7 : 1)
-            .meridianSelectableFilter(selected: selected)
-    }
-}
-
 struct ConnectionsPage: View {
     let store: AppStore
     @State private var filter = ""
@@ -303,21 +292,15 @@ struct ConnectionsPage: View {
         }()
         VStack(spacing: 16) {
             HStack(spacing: 10) {
-                HStack(spacing: 7) {
-                    Image(systemName:"magnifyingglass").foregroundStyle(searching ? P.skyInk : P.inkTertiary)
-                    TextField("按域名、进程、规则或 UDP 过滤…",text: $filter)
-                        .focused($searching)
-                        .accessibilityIdentifier("connections.search")
-                        .onExitCommand {
-                            if filter.isEmpty { searching = false } else { filter = "" }
-                        }
-                    if !filter.isEmpty {
-                        Button { filter = ""; searching = true } label: { Image(systemName:"xmark.circle.fill") }
-                            .foregroundStyle(P.inkSecondary).accessibilityLabel("清除搜索")
-                    }
-                }
-                .padding(.horizontal,12).frame(width: 290,height:32).background(P.recessed,in:Capsule())
-                .overlay(Capsule().strokeBorder(searching ? P.sky.opacity(0.55) : P.hairline))
+                MeridianSearchField(
+                    text: $filter,
+                    prompt: "按域名、进程、规则或 UDP 过滤…",
+                    accessibilityLabel: "过滤活跃连接",
+                    clearLabel: "清除搜索",
+                    identifier: "connections.search",
+                    focused: $searching,
+                    style: .capsule(width: 290, height: 32, horizontalPadding: 12, spacing: 7)
+                )
                 Spacer()
                 Text(filter.isEmpty ? "\(list.count) 条活跃" : "符合条件 \(list.count) / \(store.telemetry.links.count)")
                     .font(.telemetry(12)).foregroundStyle(P.inkSecondary)
@@ -392,15 +375,15 @@ private struct RuleTesterCard: View {
                 Spacer()
                 Text("输入域名或 IP 即时查看命中策略").foregroundStyle(P.inkTertiary)
             }.frame(height: 24)
-            TextField("输入域名或 IP，例如 api.openai.com / youtube.com / 192.168.1.1",text: $test)
-                .focused($focused)
-                .font(.telemetry()).padding(.horizontal,14).frame(height:34)
-                .background(P.recessed,in: Capsule())
-                .overlay(Capsule().strokeBorder(focused ? P.sky.opacity(0.55) : P.hairline))
-                .accessibilityIdentifier("rule.input")
-                .onExitCommand {
-                    if test.isEmpty { focused = false } else { test = "" }
-                }
+            LabeledInputField(
+                label: "测试域名或 IP",
+                prompt: "输入域名或 IP，例如 api.openai.com / youtube.com / 192.168.1.1",
+                text: $test,
+                identifier: "rule.input",
+                surfaceStyle: .capsule,
+                font: .telemetry(),
+                focused: $focused
+            )
             if let result = RuleEngine.match(test, policies: store.rules, demo: store.demo) {
                 let item = result.policy
                 let tone = RulesPage.color(item)
@@ -510,42 +493,39 @@ struct LogsPage: View {
                         .buttonStyle(FilterStyle(selected: selection == label))
                         .meridianSelectableFilter(selected: selection == label)
                 }
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(searching ? P.skyInk : P.inkTertiary)
-                    TextField("搜索日志关键字…", text: $query)
-                        .focused($searching)
-                        .accessibilityIdentifier("logs.search")
-                        .onExitCommand {
-                            if query.isEmpty { searching = false } else { query = "" }
-                        }
-                    if !query.isEmpty {
-                        Button { query = ""; searching = true } label: { Image(systemName: "xmark.circle.fill") }
-                            .foregroundStyle(P.inkSecondary).accessibilityLabel("清除日志搜索")
-                    }
-                }
-                .padding(.horizontal, 10).frame(width: 210, height: 30).background(P.recessed, in: Capsule())
-                .overlay(Capsule().strokeBorder(searching ? P.sky.opacity(0.55) : P.hairline))
+                MeridianSearchField(
+                    text: $query,
+                    prompt: "搜索日志关键字…",
+                    accessibilityLabel: "搜索日志",
+                    clearLabel: "清除日志搜索",
+                    identifier: "logs.search",
+                    focused: $searching,
+                    style: .capsule(width: 210, height: 30, horizontalPadding: 10, spacing: 6)
+                )
                 Spacer()
                 Text(follow ? "实时流" : "已暂停").font(.telemetry(11.5)).foregroundStyle(follow ? P.inkTertiary : P.coralInk)
-                Button {
+                IconActionButton(
+                    systemImage: follow ? "arrow.down.to.line.circle.fill" : "arrow.down.to.line.circle",
+                    accessibilityLabel: follow ? "暂停跟随最新日志" : "恢复跟随最新日志",
+                    help: follow ? "暂停滚动以复制查看" : "恢复跟随最新日志",
+                    isToggled: follow,
+                    toggledValue: "实时流",
+                    untoggledValue: "已暂停",
+                    foregroundStyle: P.skyInk
+                ) {
                     follow.toggle()
                     pausedSnapshot = follow ? nil : store.telemetry.logs
-                } label: {
-                    Image(systemName: follow ? "arrow.down.to.line.circle.fill" : "arrow.down.to.line.circle")
                 }
-                .foregroundStyle(P.skyInk)
-                .meridianIconButtonAccessibility(
-                    label: follow ? "暂停跟随最新日志" : "恢复跟随最新日志",
-                    help: follow ? "暂停滚动以复制查看" : "恢复跟随最新日志",
-                    value: follow ? "实时流" : "已暂停"
-                )
-                Button {
+                IconActionButton(
+                    systemImage: "trash",
+                    accessibilityLabel: "清空日志",
+                    help: "清空显示",
+                    foregroundStyle: P.inkSecondary
+                ) {
                     store.telemetry.logs.removeAll()
                     pausedSnapshot = nil
-                } label: { Image(systemName:"trash") }
-                    .padding(.leading,5)
-                    .foregroundStyle(P.inkSecondary)
-                    .meridianIconButtonAccessibility(label: "清空日志", help: "清空显示")
+                }
+                .padding(.leading, 5)
             }
             ScrollViewReader { proxy in
                 ScrollView {

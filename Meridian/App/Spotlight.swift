@@ -266,16 +266,22 @@ private struct CommandView: View {
     @FocusState private var focused: Bool
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Image(systemName: "magnifyingglass").font(.ui(16, .medium)).foregroundStyle(P.sky)
-                TextField("直飞任意城市节点、切换模式、或切午夜航图…", text: $model.query)
-                    .focused($focused).font(.ui(14)).accessibilityIdentifier("spotlight.query")
+            MeridianSearchField(
+                text: $model.query,
+                prompt: "直飞任意城市节点、切换模式、或切午夜航图…",
+                accessibilityLabel: "搜索节点或命令",
+                clearLabel: "清除搜索",
+                identifier: "spotlight.query",
+                focused: $focused,
+                style: .spotlight,
+                onExit: { model.store.spotlight.dismiss() }
+            ) {
                 Button("ESC") { model.store.spotlight.dismiss() }
                     .focusable(false)
                     .focusEffectDisabled()
                     .font(.telemetry(11)).foregroundStyle(P.inkTertiary)
                     .padding(.horizontal, 5).padding(.vertical, 3).background(P.recessed, in: RoundedRectangle(cornerRadius: 4))
-            }.padding(.horizontal, 16).frame(height: 50)
+            }
             Hairline()
             let rows = model.options
             if rows.isEmpty {

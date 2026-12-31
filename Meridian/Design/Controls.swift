@@ -273,3 +273,378 @@ struct EmptyState: View {
         }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+struct FilterStyle: ButtonStyle {
+    let selected: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.ui(12, .medium))
+            .foregroundStyle(selected ? Color.white : P.inkSecondary)
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(selected ? P.sky : P.recessed, in: Capsule())
+            .contentShape(Capsule())
+            .opacity(configuration.isPressed ? 0.7 : 1)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+enum MeridianSearchFieldStyle {
+    case capsule(width: CGFloat, height: CGFloat = 32, horizontalPadding: CGFloat = 12, spacing: CGFloat = 7)
+    case spotlight
+}
+
+struct MeridianSearchField<Trailing: View>: View {
+    @Binding var text: String
+    let prompt: String
+    let accessibilityLabel: String
+    let clearLabel: String
+    let identifier: String?
+    var focused: FocusState<Bool>.Binding
+    let style: MeridianSearchFieldStyle
+    let onExit: (() -> Void)?
+    private let trailing: Trailing
+
+    init(
+        text: Binding<String>,
+        prompt: String,
+        accessibilityLabel: String,
+        clearLabel: String = "清除搜索",
+        identifier: String? = nil,
+        focused: FocusState<Bool>.Binding,
+        style: MeridianSearchFieldStyle,
+        onExit: (() -> Void)? = nil,
+        @ViewBuilder trailing: () -> Trailing
+    ) {
+        precondition(
+            !accessibilityLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "MeridianSearchField requires a non-empty accessibilityLabel"
+        )
+        self._text = text
+        self.prompt = prompt
+        self.accessibilityLabel = accessibilityLabel
+        self.clearLabel = clearLabel
+        self.identifier = identifier
+        self.focused = focused
+        self.style = style
+        self.onExit = onExit
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        let isFocused = focused.wrappedValue
+        switch style {
+        case .capsule(let width, let height, let horizontalPadding, let spacing):
+            HStack(spacing: spacing) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(isFocused ? P.skyInk : P.inkTertiary)
+                    .accessibilityHidden(true)
+                TextField(prompt, text: $text)
+                    .focused(focused)
+                    .accessibilityLabel(accessibilityLabel)
+                    .applyAccessibilityIdentifier(identifier)
+                    .onExitCommand { handleExit() }
+                if !text.isEmpty {
+                    Button {
+                        text = ""
+                        focused.wrappedValue = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .foregroundStyle(P.inkSecondary)
+                    .accessibilityLabel(clearLabel)
+                }
+                trailing
+            }
+            .padding(.horizontal, horizontalPadding)
+            .frame(width: width, height: height)
+            .background(P.recessed, in: Capsule())
+            .overlay(Capsule().strokeBorder(isFocused ? P.sky.opacity(0.55) : P.hairline))
+
+        case .spotlight:
+            HStack(spacing: 12) {
+                Image(systemName: "magnifyingglass")
+                    .font(.ui(16, .medium))
+                    .foregroundStyle(P.sky)
+                    .accessibilityHidden(true)
+                TextField(prompt, text: $text)
+                    .focused(focused)
+                    .font(.ui(14))
+                    .accessibilityLabel(accessibilityLabel)
+                    .applyAccessibilityIdentifier(identifier)
+                    .onExitCommand { handleExit() }
+                if !text.isEmpty {
+                    Button {
+                        text = ""
+                        focused.wrappedValue = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.ui(13))
+                    }
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .foregroundStyle(P.inkSecondary)
+                    .accessibilityLabel(clearLabel)
+                }
+                trailing
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 50)
+        }
+    }
+
+    private func handleExit() {
+        if let onExit {
+            onExit()
+        } else if text.isEmpty {
+            focused.wrappedValue = false
+        } else {
+            text = ""
+        }
+    }
+}
+
+extension MeridianSearchField where Trailing == EmptyView {
+    init(
+        text: Binding<String>,
+        prompt: String,
+        accessibilityLabel: String,
+        clearLabel: String = "清除搜索",
+        identifier: String? = nil,
+        focused: FocusState<Bool>.Binding,
+        style: MeridianSearchFieldStyle,
+        onExit: (() -> Void)? = nil
+    ) {
+        self.init(
+            text: text,
+            prompt: prompt,
+            accessibilityLabel: accessibilityLabel,
+            clearLabel: clearLabel,
+            identifier: identifier,
+            focused: focused,
+            style: style,
+            onExit: onExit
+        ) {
+            EmptyView()
+        }
+    }
+}
+
+enum LabeledInputSurfaceStyle {
+    case rounded
+    case capsule
+}
+
+struct LabeledInputField: View {
+    let label: String
+    let prompt: String
+    @Binding var text: String
+    let accessibilityLabel: String?
+    let identifier: String?
+    let surfaceStyle: LabeledInputSurfaceStyle
+    let font: Font
+    var focused: FocusState<Bool>.Binding?
+    let onExit: (() -> Void)?
+
+    init(
+        label: String,
+        prompt: String,
+        text: Binding<String>,
+        accessibilityLabel: String? = nil,
+        identifier: String? = nil,
+        surfaceStyle: LabeledInputSurfaceStyle = .rounded,
+        font: Font = .ui(13),
+        focused: FocusState<Bool>.Binding? = nil,
+        onExit: (() -> Void)? = nil
+    ) {
+        precondition(
+            !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "LabeledInputField requires a non-empty label"
+        )
+        self.label = label
+        self.prompt = prompt
+        self._text = text
+        self.accessibilityLabel = accessibilityLabel
+        self.identifier = identifier
+        self.surfaceStyle = surfaceStyle
+        self.font = font
+        self.focused = focused
+        self.onExit = onExit
+    }
+
+    private var resolvedAccessibilityLabel: String {
+        let candidate = accessibilityLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let candidate, !candidate.isEmpty { return candidate }
+        return label
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label)
+                .font(.ui(11.5, .medium))
+                .foregroundStyle(P.inkSecondary)
+                .accessibilityHidden(true)
+            field
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private var field: some View {
+        let isFocused = focused?.wrappedValue ?? false
+        let base = TextField(prompt, text: $text)
+            .inputSurface(style: surfaceStyle, font: font, focused: isFocused)
+            .accessibilityLabel(resolvedAccessibilityLabel)
+            .applyAccessibilityIdentifier(identifier)
+
+        if let focused {
+            base
+                .focused(focused)
+                .onExitCommand {
+                    if let onExit {
+                        onExit()
+                    } else if text.isEmpty {
+                        focused.wrappedValue = false
+                    } else {
+                        text = ""
+                    }
+                }
+        } else if let onExit {
+            base.onExitCommand(perform: onExit)
+        } else {
+            base
+        }
+    }
+}
+
+struct IconActionButton: View {
+    let systemImage: String
+    let accessibilityLabel: String
+    let help: String?
+    let isToggled: Bool?
+    let toggledValue: String?
+    let untoggledValue: String?
+    let foregroundStyle: Color
+    let action: () -> Void
+
+    init(
+        systemImage: String,
+        accessibilityLabel: String,
+        help: String? = nil,
+        isToggled: Bool? = nil,
+        toggledValue: String? = nil,
+        untoggledValue: String? = nil,
+        foregroundStyle: Color = P.inkSecondary,
+        action: @escaping () -> Void
+    ) {
+        precondition(
+            !accessibilityLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "IconActionButton requires a non-empty accessibilityLabel"
+        )
+        self.systemImage = systemImage
+        self.accessibilityLabel = accessibilityLabel
+        self.help = help
+        self.isToggled = isToggled
+        self.toggledValue = toggledValue
+        self.untoggledValue = untoggledValue
+        self.foregroundStyle = foregroundStyle
+        self.action = action
+    }
+
+    private var accessibilityValueText: String? {
+        guard let isToggled else { return nil }
+        return isToggled ? (toggledValue ?? "已开启") : (untoggledValue ?? "已关闭")
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+        }
+        .foregroundStyle(foregroundStyle)
+        .meridianIconButtonAccessibility(
+            label: accessibilityLabel,
+            help: help ?? accessibilityLabel,
+            value: accessibilityValueText
+        )
+        .accessibilityAddTraits(isToggled != nil ? .isToggle : [])
+    }
+}
+
+struct PopoverTriggerAccessibility: ViewModifier {
+    let label: String
+    let expanded: Bool
+    let hint: String
+    var valuePrefix: String? = nil
+
+    private var resolvedValue: String {
+        let state = expanded ? "已展开" : "已收起"
+        if let valuePrefix, !valuePrefix.isEmpty {
+            return "\(valuePrefix)，\(state)"
+        }
+        return state
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(label)
+            .accessibilityValue(resolvedValue)
+            .accessibilityHint(hint)
+    }
+}
+
+extension View {
+    func inputSurface(
+        style: LabeledInputSurfaceStyle = .rounded,
+        font: Font = .ui(13),
+        focused: Bool = false
+    ) -> some View {
+        let isCapsule = style == .capsule
+        return textFieldStyle(.plain)
+            .font(font)
+            .padding(.horizontal, isCapsule ? 14 : 12)
+            .frame(height: isCapsule ? 34 : 35)
+            .background {
+                if isCapsule {
+                    Capsule().fill(P.recessed)
+                } else {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(P.recessed)
+                }
+            }
+            .overlay {
+                if isCapsule {
+                    Capsule().strokeBorder(focused ? P.sky.opacity(0.55) : P.hairline)
+                } else if focused {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(P.sky.opacity(0.55))
+                }
+            }
+    }
+
+    func popoverTriggerAccessibility(
+        label: String,
+        expanded: Bool,
+        hint: String,
+        valuePrefix: String? = nil
+    ) -> some View {
+        modifier(
+            PopoverTriggerAccessibility(
+                label: label,
+                expanded: expanded,
+                hint: hint,
+                valuePrefix: valuePrefix
+            )
+        )
+    }
+
+    @ViewBuilder
+    func applyAccessibilityIdentifier(_ id: String?) -> some View {
+        if let id {
+            self.accessibilityIdentifier(id)
+        } else {
+            self
+        }
+    }
+}

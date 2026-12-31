@@ -76,12 +76,6 @@ private extension View {
     @ViewBuilder func applyIdentifier(_ id: String?) -> some View {
         if let id { self.accessibilityIdentifier(id) } else { self }
     }
-    func inputSurface() -> some View {
-        textFieldStyle(.plain)
-            .font(.ui(13))
-            .padding(.horizontal,12).frame(height:35)
-            .background(P.recessed,in:RoundedRectangle(cornerRadius:10))
-    }
 }
 
 struct ProfileForm: View {
@@ -106,7 +100,11 @@ struct ProfileForm: View {
                 error = nil
             }.disabled(working)
             VStack(alignment:.leading,spacing:12) {
-                TextField("订阅名称（可选）",text:$name).inputSurface()
+                LabeledInputField(
+                    label: "订阅名称（可选）",
+                    prompt: "订阅名称（可选）",
+                    text: $name
+                )
                 switch kind {
                 case .remote:
                     RevealableURLField(text: $address, revealed: $showAddress) {
