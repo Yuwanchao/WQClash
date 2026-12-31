@@ -260,4 +260,198 @@ struct ProfileTests {
         }
         #expect(try SecureSubscriptionSource.parse(" https://example.test/a?key=one%20two ").host == "example.test")
     }
+
+    @Test func providerKeyUniquenessAndAllowlist() throws {
+        // Case-variant Path on inline proxy-provider and rule-provider must be rejected
+        let inlineProxyWithCapitalPath = ProfileContent(yaml: """
+        proxy-providers:
+          evil:
+            type: inline
+            Path: ../../canary.yaml
+            payload:
+              - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+        """)
+        #expect(throws: MeridianError.unsupportedProfile) {
+            _ = try ConfigBuilder.build(profile: inlineProxyWithCapitalPath, mixedPort: 7907, controller: 55920, secret: "s")
+        }
+
+        let inlineRuleWithCapitalPath = ProfileContent(yaml: """
+        proxies:
+          - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+        rule-providers:
+          evil:
+            Type: inline
+            PATH: ../../canary.yaml
+            behavior: classical
+            payload:
+              - DOMAIN-SUFFIX,example.test
+        """)
+        #expect(throws: MeridianError.unsupportedProfile) {
+            _ = try ConfigBuilder.build(profile: inlineRuleWithCapitalPath, mixedPort: 7907, controller: 55920, secret: "s")
+        }
+
+        // Case-variant Type: file or blocked URL must be rejected
+        let capitalFileType = ProfileContent(yaml: """
+        proxy-providers:
+          evil:
+            Type: file
+            Path: /etc/hosts
+        """)
+        #expect(throws: MeridianError.unsupportedProfile) {
+            _ = try ConfigBuilder.count(capitalFileType)
+        }
+
+        let capitalBlockedURL = ProfileContent(yaml: """
+        proxy-providers:
+          evil:
+            Type: http
+            URL: https://127.0.0.1/secret.yaml
+        """)
+        #expect(throws: MeridianError.unsupportedProfile) {
+            _ = try ConfigBuilder.count(capitalBlockedURL)
+        }
+
+        // Duplicate lowercase or case-variant keys in nested mappings must throw invalidYAML
+        let duplicateCaseKeys = ProfileContent(yaml: """
+        proxy-providers:
+          evil:
+            type: http
+            url: https://cdn.example.test/sub.yaml
+            path: ./safe.yaml
+            Path: ../../canary.yaml
+        """)
+        #expect(throws: MeridianError.invalidYAML) {
+            _ = try ConfigBuilder.build(profile: duplicateCaseKeys, mixedPort: 7907, controller: 55920, secret: "s")
+        }
+
+        let duplicateLowercaseKeys = ProfileContent(yaml: """
+        proxies:
+          - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+        rule-providers:
+          dup:
+            type: http
+            url: https://cdn.example.test/a.yaml
+            url: https://cdn.example.test/b.yaml
+        """)
+        #expect(throws: MeridianError.invalidYAML) {
+            _ = try ConfigBuilder.count(duplicateLowercaseKeys)
+        }
+
+        // Non-string mapping keys (integer / boolean) inside provider blocks must throw invalidYAML
+        for nonStringKey in ["123: foo", "true: foo"] {
+            let badKey = ProfileContent(yaml: """
+            proxy-providers:
+              bad:
+                type: http
+                url: https://cdn.example.test/sub.yaml
+                \(nonStringKey)
+            """)
+            #expect(throws: MeridianError.invalidYAML) {
+                _ = try ConfigBuilder.count(badKey)
+            }
+        }
+
+        // YAML merge keys (<<) attempting to smuggle case-variant Path into inline provider must be rejected
+        let mergeSmuggleInline = ProfileContent(yaml: """
+        base: &base
+          Path: ../../canary.yaml
+        proxies:
+          - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+        rule-providers:
+          evil:
+            type: inline
+            <<: *base
+            behavior: domain
+            payload:
+              - example.test
+        """)
+        #expect(throws: MeridianError.unsupportedProfile) {
+            _ = try ConfigBuilder.count(mergeSmuggleInline)
+        }
+
+        // HTTP provider with only case-variant Path / URL / Type is normalized and confined, never emitting Path
+        let capitalHTTP = ProfileContent(yaml: """
+        proxy-providers:
+          remote:
+            Type: http
+            URL: https://cdn.example.test/nodes.yaml
+            Path: ../../canary.yaml
+            unlisted-field: dropped
+        """)
+        let normalizedBuilt = try ConfigBuilder.build(profile: capitalHTTP, mixedPort: 7907, controller: 55920, secret: "s")
+        #expect(!normalizedBuilt.contains("Path:"))
+        #expect(!normalizedBuilt.contains("canary.yaml"))
+        #expect(!normalizedBuilt.contains("unlisted-field"))
+        let normalizedTree = try #require(try Yams.compose(yaml: normalizedBuilt))
+        let remoteProvider = try #require(normalizedTree["proxy-providers"]?["remote"])
+        #expect(remoteProvider["type"]?.string == "http")
+        #expect(remoteProvider["url"]?.string == "https://cdn.example.test/nodes.yaml")
+        #expect(remoteProvider["path"]?.string == "./providers/proxy-providers-0.yaml")
+
+        // Overlay merge introducing case-variant duplicate key must be rejected
+        let baseHTTP = ProfileContent(
+            yaml: """
+            proxy-providers:
+              remote:
+                type: http
+                url: https://cdn.example.test/nodes.yaml
+                path: ./local.yaml
+            """,
+            overrides: """
+            proxy-providers:
+              remote:
+                Path: ../../canary.yaml
+            """
+        )
+        #expect(throws: MeridianError.invalidOverride) {
+            _ = try ConfigBuilder.build(profile: baseHTTP, mixedPort: 7907, controller: 55920, secret: "s")
+        }
+
+        // Valid HTTP and inline proxy-providers and rule-providers with legitimate optional fields succeed
+        let validProviders = ProfileContent(yaml: """
+        base-http: &base_http
+          interval: 3600
+        proxy-providers:
+          hk-http:
+            <<: *base_http
+            type: http
+            url: https://cdn.example.test/hk.yaml
+            filter: "HK|香港"
+            health-check:
+              enable: true
+              url: https://www.gstatic.com/generate_204
+              interval: 300
+          hk-inline:
+            type: inline
+            payload:
+              - { name: 内联节点, type: http, server: 127.0.0.1, port: 43801 }
+        rule-providers:
+          reject-http:
+            type: http
+            behavior: domain
+            format: yaml
+            url: https://cdn.example.test/reject.yaml
+            interval: 86400
+          custom-inline:
+            type: inline
+            behavior: classical
+            payload:
+              - DOMAIN-SUFFIX,example.test
+        """)
+        let validBuilt = try ConfigBuilder.build(profile: validProviders, mixedPort: 7907, controller: 55920, secret: "s")
+        let validTree = try #require(try Yams.compose(yaml: validBuilt))
+        #expect(validTree["proxy-providers"]?["hk-http"]?["path"]?.string == "./providers/proxy-providers-0.yaml")
+        #expect(validTree["proxy-providers"]?["hk-http"]?["interval"]?.int == 3600)
+        #expect(validTree["proxy-providers"]?["hk-http"]?["filter"]?.string == "HK|香港")
+        #expect(validTree["proxy-providers"]?["hk-http"]?["health-check"]?["enable"]?.bool == true)
+        #expect(validTree["proxy-providers"]?["hk-inline"]?["type"]?.string == "inline")
+        #expect(validTree["proxy-providers"]?["hk-inline"]?["path"] == nil)
+        #expect(validTree["proxy-providers"]?["hk-inline"]?["payload"]?.sequence?.count == 1)
+        #expect(validTree["rule-providers"]?["reject-http"]?["path"]?.string == "./providers/rule-providers-0.yaml")
+        #expect(validTree["rule-providers"]?["reject-http"]?["behavior"]?.string == "domain")
+        #expect(validTree["rule-providers"]?["reject-http"]?["format"]?.string == "yaml")
+        #expect(validTree["rule-providers"]?["custom-inline"]?["type"]?.string == "inline")
+        #expect(validTree["rule-providers"]?["custom-inline"]?["path"] == nil)
+        #expect(validTree["rule-providers"]?["custom-inline"]?["payload"]?.sequence?.count == 1)
+    }
 }
