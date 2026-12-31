@@ -518,9 +518,7 @@ extension AppStore {
         watch(live,name:"内存",feed:client.memory) { [weak self] sample in
             self?.telemetry.memory = sample.inuse > 0 ? sample.inuse : nil
         }
-        watch(live,name:"日志",feed:client.logs) { [weak self] item in
-            self?.telemetry.log(item.type == "warning" ? "WARN" : item.type,item.sanitized)
-        }
+        watchLogs(live)
         streams.append(Task { [weak self] in
             var ticks = 0
             while !Task.isCancelled {
@@ -539,6 +537,49 @@ extension AppStore {
                    !self.probing, self.scanning == nil, !self.testingMedia {
                     await self.reconcile(live)
                 }
+            }
+        })
+    }
+
+    private func watchLogs(_ live: LiveSession) {
+        let client = live.client
+        let sessionID = live.id
+        let epoch = telemetry.logEpoch
+        streams.append(Task.detached(priority: .utility) { [weak self] in
+            var retries = 0
+            while !Task.isCancelled {
+                let received = OSAllocatedUnfairLock(initialState: false)
+                do {
+                    let stream = client.logs()
+                    try await LiveLogBatcher.consume(stream, epoch: epoch) { batch, batchEpoch in
+                        received.withLock { $0 = true }
+                        await MainActor.run {
+                            guard let self, !Task.isCancelled, self.session?.id == sessionID else { return }
+                            self.telemetry.appendLogs(batch, epoch: batchEpoch)
+                        }
+                    }
+                    if received.withLock({ $0 }) { retries = 0 }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if received.withLock({ $0 }) { retries = 0 }
+                    let shouldWarn = retries == 0
+                    let active = await MainActor.run { () -> Bool in
+                        guard let self, !Task.isCancelled, self.session?.id == sessionID else { return false }
+                        if shouldWarn { self.telemetry.log("WARN", "日志推送中断，正在重连…") }
+                        return true
+                    }
+                    guard active else { return }
+                }
+                guard !Task.isCancelled else { return }
+                let stillActive = await MainActor.run { () -> Bool in
+                    guard let self, !Task.isCancelled, self.session?.id == sessionID else { return false }
+                    return true
+                }
+                guard stillActive else { return }
+                retries = min(5, retries + 1)
+                try? await Task.sleep(for: .seconds(retries))
             }
         })
     }

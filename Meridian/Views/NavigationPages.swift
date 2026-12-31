@@ -488,21 +488,51 @@ struct RulesPage: View {
 }
 
 struct LogsPage: View {
+    private struct FilterKey: Equatable {
+        let revision: UInt64
+        let selection: String
+        let query: String
+        let follow: Bool
+    }
+
     let store: AppStore
     @State private var selection = "全部"
     @State private var query = ""
     @State private var follow = true
     @State private var pausedSnapshot: [LogItem]?
+    @State private var pausedRevision: UInt64 = 0
+    @State private var filteredLogs: [LogItem]
+    @State private var lastScrolledID: UUID?
     @FocusState private var searching: Bool
     private let labels = ["全部","Info","Warn","Error"]
 
-    var body: some View {
+    init(store: AppStore) {
+        self.store = store
+        _filteredLogs = State(initialValue: LogFilter.filter(store.telemetry.logs, selection: "全部", query: ""))
+    }
+
+    private var filterKey: FilterKey {
+        FilterKey(
+            revision: follow ? store.telemetry.logRevision : pausedRevision,
+            selection: selection,
+            query: query,
+            follow: follow
+        )
+    }
+
+    private func recomputeFilteredLogs() {
         let source = follow ? store.telemetry.logs : (pausedSnapshot ?? store.telemetry.logs)
-        let logs = source.filter { item in
-            let levelMatch = selection == "全部" || item.level == selection.uppercased() || (selection == "Info" && item.level == "DNS")
-            guard levelMatch else { return false }
-            return query.isEmpty || item.text.localizedCaseInsensitiveContains(query) || item.level.localizedCaseInsensitiveContains(query)
-        }
+        filteredLogs = LogFilter.filter(source, selection: selection, query: query)
+    }
+
+    private func scrollToLatest(_ id: UUID?, proxy: ScrollViewProxy) {
+        guard follow, let id, id != lastScrolledID else { return }
+        lastScrolledID = id
+        proxy.scrollTo(id, anchor: .bottom)
+    }
+
+    var body: some View {
+        let logs = filteredLogs
         VStack(spacing:14) {
             HStack(spacing:8) {
                 ForEach(labels,id:\.self) { label in
@@ -529,7 +559,13 @@ struct LogsPage: View {
                 Text(follow ? "实时流" : "已暂停").font(.telemetry(11.5)).foregroundStyle(follow ? P.inkTertiary : P.coralInk)
                 Button {
                     follow.toggle()
-                    pausedSnapshot = follow ? nil : store.telemetry.logs
+                    if follow {
+                        pausedSnapshot = nil
+                    } else {
+                        pausedSnapshot = store.telemetry.logs
+                        pausedRevision = store.telemetry.logRevision
+                        lastScrolledID = nil
+                    }
                 } label: {
                     Image(systemName: follow ? "arrow.down.to.line.circle.fill" : "arrow.down.to.line.circle")
                 }
@@ -540,8 +576,14 @@ struct LogsPage: View {
                     value: follow ? "实时流" : "已暂停"
                 )
                 Button {
-                    store.telemetry.logs.removeAll()
-                    pausedSnapshot = nil
+                    store.telemetry.clearLogs()
+                    lastScrolledID = nil
+                    if follow {
+                        pausedSnapshot = nil
+                    } else {
+                        pausedSnapshot = []
+                        pausedRevision = store.telemetry.logRevision
+                    }
                 } label: { Image(systemName:"trash") }
                     .padding(.leading,5)
                     .foregroundStyle(P.inkSecondary)
@@ -573,12 +615,16 @@ struct LogsPage: View {
                     }
                 }
                 .meridianGlass(.deckCard)
-                .onChange(of: logs.last?.id,initial:true) { _, id in
-                    if follow, let id { proxy.scrollTo(id,anchor:.bottom) }
+                .onChange(of: filterKey, initial: true) { _, _ in
+                    recomputeFilteredLogs()
+                }
+                .onChange(of: filteredLogs.last?.id, initial: true) { _, id in
+                    scrollToLatest(id, proxy: proxy)
                 }
                 .onChange(of: follow) { _, active in
-                    if active, let id = store.telemetry.logs.last?.id {
-                        proxy.scrollTo(id, anchor: .bottom)
+                    if active {
+                        recomputeFilteredLogs()
+                        scrollToLatest(filteredLogs.last?.id, proxy: proxy)
                     }
                 }
             }

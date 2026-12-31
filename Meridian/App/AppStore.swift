@@ -601,22 +601,30 @@ enum AppSheet: Identifiable {
     var history = DemoData.history()
     var links = DemoData.links
     var logs = DemoData.logs
+    var logRevision: UInt64 = 0
     var memory: Int64? = 58 * 1024 * 1024
     var bytes: Int64 = 4_939_212_390
     var active = true
     var streamReady = true
     private var tick = 0
+    @ObservationIgnored nonisolated let logEpoch = LogEpoch()
     var down: Double { active ? (history.points.last?.down ?? 0) : 0 }
     var up: Double { active ? (history.points.last?.up ?? 0) : 0 }
 
     func clear() {
         history = RateHistory()
         links = []
-        logs = []
+        clearLogs()
         memory = nil
         bytes = 0
         active = true
         streamReady = false
+    }
+
+    func clearLogs() {
+        logEpoch.advance()
+        logs = []
+        logRevision &+= 1
     }
 
     func sample() {
@@ -631,7 +639,15 @@ enum AppSheet: Identifiable {
     }
 
     func log(_ level: String, _ text: String) {
-        logs.append(.init(level, text))
-        if logs.count > 800 { logs.removeFirst(logs.count - 800) }
+        appendLogs([LogItem(level, text)])
+    }
+
+    func appendLogs(_ batch: [LogItem], epoch: UInt64? = nil) {
+        guard !batch.isEmpty else { return }
+        if let epoch, epoch != logEpoch.current { return }
+        var updated = logs
+        LogRetention.append(batch, to: &updated)
+        logs = updated
+        logRevision &+= 1
     }
 }
