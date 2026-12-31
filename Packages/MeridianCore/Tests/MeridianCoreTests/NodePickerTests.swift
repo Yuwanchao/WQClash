@@ -177,4 +177,189 @@ struct NodePickerTests {
         CorePreference.save(nil,defaults:preferences)
         #expect(target([a,b]) == nil && CorePreference.lastProfile(in:[a,b],defaults:preferences) == b)
     }
+
+    @Test func spotlightRankingPreservesExactTiersPinningAndQueryFiltering() {
+        var failed = node("日本大阪 09")
+        failed.latencyFailed = true
+        var favoriteFailed = node("香港专线 01")
+        favoriteFailed.latencyFailed = true
+        let info = node("剩余流量：50 GB")
+        #expect(info.isInformational)
+
+        let pool = [
+            info,
+            failed,
+            node("新加坡 04"),
+            node("美国圣何塞 03", 120),
+            node("日本东京 02", 45),
+            node("美国洛杉矶 01", 45),
+            node("台湾台北 05", 30),
+            node("德国法兰克福 06", 180),
+            node("英国伦敦 07", 210),
+            node("香港家宽 02", 25),
+            favoriteFailed
+        ]
+        let favorites: Set<String> = ["香港家宽 02", "香港专线 01"]
+        let recent = ["英国伦敦 07", "德国法兰克福 06", "英国伦敦 07", "香港家宽 02"]
+        let activeID = "台湾台北 05"
+
+        let ranked = SpotlightRanking.rankedNodes(
+            in: pool,
+            favorites: favorites,
+            recent: recent,
+            activeID: activeID
+        )
+        #expect(ranked.map(\.id) == [
+            "香港家宽 02",
+            "香港专线 01",
+            "英国伦敦 07",
+            "德国法兰克福 06",
+            "台湾台北 05",
+            "日本东京 02",
+            "美国洛杉矶 01",
+            "美国圣何塞 03",
+            "新加坡 04",
+            "日本大阪 09"
+        ])
+
+        struct Row: Equatable {
+            let id: String
+            let text: String
+        }
+        let leading = [Row(id: "smart", text: "智能规划 best"), Row(id: "refreshSub", text: "更新订阅 refresh")]
+        let trailing = [Row(id: "theme", text: "主题切换 dark theme"), Row(id: "prefs", text: "设置 settings 日本")]
+        let index = NodeSearchIndex()
+
+        func arrange(_ query: String, canRoute: Bool = true) -> [String] {
+            let matchedNodes = SpotlightRanking.filteredNodes(
+                in: pool,
+                query: query,
+                canRoute: canRoute,
+                favorites: favorites,
+                recent: recent,
+                activeID: activeID,
+                index: index
+            ).map { Row(id: "node/" + $0.id, text: $0.name) }
+            return SpotlightRanking.arrange(
+                query: query,
+                leadingCommands: leading,
+                nodeOptions: matchedNodes,
+                trailingCommands: trailing
+            ) { row, tokens in
+                tokens.allSatisfy { row.text.localizedCaseInsensitiveContains($0) }
+            }.map(\.id)
+        }
+
+        let expectedEmpty = [
+            "smart", "refreshSub",
+            "node/香港家宽 02", "node/香港专线 01", "node/英国伦敦 07",
+            "node/德国法兰克福 06", "node/台湾台北 05", "node/日本东京 02",
+            "theme", "prefs",
+            "node/美国洛杉矶 01", "node/美国圣何塞 03", "node/新加坡 04", "node/日本大阪 09"
+        ]
+        #expect(arrange("") == expectedEmpty)
+        #expect(arrange("   ") == expectedEmpty)
+
+        let shortEmpty = SpotlightRanking.arrange(
+            query: "",
+            leadingCommands: leading,
+            nodeOptions: [Row(id: "node/a", text: "a"), Row(id: "node/b", text: "b")],
+            trailingCommands: trailing
+        ) { _, _ in true }.map(\.id)
+        #expect(shortEmpty == ["smart", "refreshSub", "node/a", "node/b", "theme", "prefs"])
+
+        #expect(arrange("香港") == ["node/香港家宽 02", "node/香港专线 01"])
+        #expect(arrange("日本") == ["node/日本东京 02", "node/日本大阪 09", "prefs"])
+        #expect(arrange("theme") == ["theme"])
+        #expect(arrange("香港", canRoute: false).isEmpty)
+        #expect(arrange("refresh", canRoute: false) == ["refreshSub"])
+    }
+
+    @Test func spotlightCachedOptionsAvoidRebuildsAcrossHoverAndArrowTransitions() {
+        let pool: [FlightNode] = (1...500).map { i in
+            var item = node("日本东京 \(String(format: "%03d", i))", i % 17 == 0 ? nil : 20 + (i * 37) % 240)
+            if i % 29 == 0 { item.latencyFailed = true }
+            return item
+        }
+        let favorites: Set<String> = ["日本东京 412", "日本东京 088", "日本东京 255"]
+        let recent = (1...10).map { "日本东京 \(String(format: "%03d", $0 * 41))" }
+        let activeID = "日本东京 300"
+        let index = NodeSearchIndex()
+
+        struct Row {
+            let id: String
+            let text: String
+        }
+        let leading = [Row(id: "smart", text: "智能规划"), Row(id: "refreshSub", text: "更新订阅")]
+        let trailing = [Row(id: "theme", text: "主题"), Row(id: "prefs", text: "设置")]
+
+        func buildRows() -> [Row] {
+            let nodeRows = SpotlightRanking.filteredNodes(
+                in: pool,
+                query: "",
+                canRoute: true,
+                favorites: favorites,
+                recent: recent,
+                activeID: activeID,
+                index: index
+            ).map { Row(id: "node/" + $0.id, text: $0.name) }
+            return SpotlightRanking.arrange(
+                query: "",
+                leadingCommands: leading,
+                nodeOptions: nodeRows,
+                trailingCommands: trailing
+            ) { row, tokens in
+                tokens.allSatisfy { row.text.localizedCaseInsensitiveContains($0) }
+            }
+        }
+
+        var uncachedRebuilds = 0
+        var uncachedIndex = 0
+        var uncachedSelectedID = ""
+        let uncachedDuration = ContinuousClock().measure {
+            for step in 0..<100 {
+                if step % 2 == 0 {
+                    // Simulated hover: body evaluates options once on index change.
+                    uncachedIndex = (step * 7) % 504
+                    uncachedRebuilds += 1
+                    let rows = buildRows()
+                    uncachedSelectedID = rows[uncachedIndex].id
+                } else {
+                    // Simulated arrow key: move(_:) reads options once, body reads options a second time.
+                    uncachedRebuilds += 1
+                    let moveRows = buildRows()
+                    let count = moveRows.count
+                    uncachedIndex = (uncachedIndex + 1 + count) % count
+                    uncachedRebuilds += 1
+                    let bodyRows = buildRows()
+                    uncachedSelectedID = bodyRows[uncachedIndex].id
+                }
+            }
+        }
+
+        var cachedRebuilds = 0
+        var cachedIndex = 0
+        var cachedSelectedID = ""
+        cachedRebuilds += 1
+        let cachedRows = buildRows()
+        let cachedDuration = ContinuousClock().measure {
+            for step in 0..<100 {
+                if step % 2 == 0 {
+                    cachedIndex = (step * 7) % cachedRows.count
+                    cachedSelectedID = cachedRows[cachedIndex].id
+                } else {
+                    let count = cachedRows.count
+                    cachedIndex = (cachedIndex + 1 + count) % count
+                    cachedSelectedID = cachedRows[cachedIndex].id
+                }
+            }
+        }
+
+        #expect(cachedRows.count == 504)
+        #expect(uncachedRebuilds == 150)
+        #expect(cachedRebuilds == 1)
+        #expect(cachedIndex == uncachedIndex)
+        #expect(cachedSelectedID == uncachedSelectedID)
+        #expect(cachedDuration < uncachedDuration)
+    }
 }

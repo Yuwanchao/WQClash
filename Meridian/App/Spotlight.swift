@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import MeridianCore
+import Observation
 import SwiftUI
 
 /// Opt-in registration. Carbon only receives this key combination, not a stream of keystrokes.
@@ -62,6 +63,7 @@ private final class CommandPanel: NSPanel {
 
 @MainActor final class SpotlightHost: NSObject, NSWindowDelegate {
     private var panel: CommandPanel?
+    private var model: CommandsModel?
     nonisolated(unsafe) private var monitor: Any?
 
     deinit {
@@ -72,6 +74,7 @@ private final class CommandPanel: NSPanel {
         if panel != nil { dismiss(); return }
         guard store.sheet == nil, NSApp.modalWindow == nil else { return }
         let model = CommandsModel(store: store)
+        self.model = model
         let panel = CommandPanel(contentRect: .init(x: 0, y: 0, width: 520, height: 402),
                                  styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         self.panel = panel
@@ -113,6 +116,8 @@ private final class CommandPanel: NSPanel {
     func dismiss() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        model?.stopObserving()
+        model = nil
         let closing = panel
         panel = nil
         closing?.delegate = nil
@@ -123,9 +128,20 @@ private final class CommandPanel: NSPanel {
 
 @MainActor @Observable private final class CommandsModel {
     let store: AppStore
-    var query = "" { didSet { index = 0; scrollTarget = nil } }
+    var query = "" {
+        didSet {
+            guard query != oldValue else { return }
+            index = 0
+            scrollTarget = nil
+            rebuildOptions()
+        }
+    }
     var index = 0
     var scrollTarget: String?
+    private(set) var options: [Option] = []
+
+    @ObservationIgnored private var isObserving = true
+    @ObservationIgnored private var observationTicket = 0
 
     struct Option: Identifiable {
         let id: String
@@ -136,7 +152,11 @@ private final class CommandPanel: NSPanel {
         let opensWindow: Bool
         let action: () -> Void
     }
-    init(store: AppStore) { self.store = store }
+
+    init(store: AppStore) {
+        self.store = store
+        rebuildOptions()
+    }
 
     private static let pageKeywords: [Page: String] = [
         .overview: "overview home map shijie shouye",
@@ -148,23 +168,48 @@ private final class CommandPanel: NSPanel {
         .unlock: "unlock media streaming jiesuo"
     ]
 
-    var options: [Option] {
-        let store = store
-        let tokens = NodeSearchIndex.tokens(query)
-        let favorites = store.favoriteNodeIDs
-        let recent = store.recentNodeIDs
-        let activeID = store.activeID
-        let rankedNodes = store.pool.filter { !$0.isInformational }.sorted { a, b in
-            func tier(_ n: FlightNode) -> (Int, Int) {
-                if favorites.contains(n.id) { return (0, n.latency ?? Int.max - 1) }
-                if let r = recent.firstIndex(of: n.id) { return (1, r) }
-                if n.id == activeID { return (2, 0) }
-                if n.latencyFailed { return (4, Int.max) }
-                return (3, n.latency ?? Int.max - 1)
-            }
-            let ta = tier(a), tb = tier(b)
-            return ta.0 != tb.0 ? ta.0 < tb.0 : ta.1 < tb.1
+    func stopObserving() {
+        isObserving = false
+        observationTicket &+= 1
+    }
+
+    func rebuildOptions() {
+        guard isObserving else { return }
+        observationTicket &+= 1
+        let ticket = observationTicket
+        let currentQuery = query
+        let built: [Option] = withObservationTracking {
+            buildOptions(for: currentQuery)
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.refreshOptions(ticket: ticket) }
         }
+        options = built
+        if options.isEmpty {
+            index = 0
+            scrollTarget = nil
+        } else if !options.indices.contains(index) {
+            index = 0
+        }
+    }
+
+    private func refreshOptions(ticket: Int) {
+        guard isObserving, observationTicket == ticket else { return }
+        rebuildOptions()
+    }
+
+    private func buildOptions(for currentQuery: String) -> [Option] {
+        let store = store
+        let favorites = store.favoriteNodeIDs
+        let activeID = store.activeID
+        let filteredNodes: [FlightNode] = store.canRoute ? SpotlightRanking.filteredNodes(
+            in: store.pool,
+            query: currentQuery,
+            canRoute: true,
+            favorites: favorites,
+            recent: store.recentNodeIDs,
+            activeID: activeID,
+            index: store.nodeSearch
+        ) : []
         var rows: [Option] = []
         if let staged = store.visibleReadyUpdate {
             rows.append(Option(
@@ -185,8 +230,7 @@ private final class CommandPanel: NSPanel {
                    words: "update refresh sub 更新 订阅 刷新 gengxin dingyue",
                    isNode: false, opensWindow: false, action: store.refreshCurrentSubscription)
         ]
-        let nodeOptions: [Option] = store.canRoute ? rankedNodes.compactMap { node in
-            if !tokens.isEmpty && !store.nodeSearch.matches(node, tokens: tokens) { return nil }
+        let nodeOptions: [Option] = filteredNodes.map { node in
             let star = favorites.contains(node.id) ? "★ " : (node.id == activeID ? "✓ " : "")
             return Option(id: "node/" + node.id,
                           title: node.flag + "  " + star + node.displayTitle,
@@ -194,7 +238,7 @@ private final class CommandPanel: NSPanel {
                           words: node.name, isNode: true, opensWindow: false) {
                 store.selectNode(node, returnToOverview: store.window?.isVisible == true)
             }
-        } : []
+        }
 
         var commands: [Option] = []
         commands.append(Option(id: "theme", title: "切换 晴日海雾 / 午夜航图", meta: "主题切换",
@@ -228,17 +272,16 @@ private final class CommandPanel: NSPanel {
             store.openSettings()
         })
 
-        let q = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if q.isEmpty {
-            let pinnedCount = min(6, nodeOptions.count)
-            return rows + Array(nodeOptions.prefix(pinnedCount)) + commands + Array(nodeOptions.dropFirst(pinnedCount))
-        }
-        let filteredCommands = (rows + commands).filter { row in
+        return SpotlightRanking.arrange(
+            query: currentQuery,
+            leadingCommands: rows,
+            nodeOptions: nodeOptions,
+            trailingCommands: commands
+        ) { row, tokens in
             tokens.allSatisfy { term in
                 (row.title + " " + row.meta + " " + row.words).localizedCaseInsensitiveContains(term)
             }
         }
-        return nodeOptions + filteredCommands
     }
 
     func move(_ direction: Int) {
