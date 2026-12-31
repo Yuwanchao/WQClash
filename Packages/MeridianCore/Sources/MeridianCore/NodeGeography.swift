@@ -192,32 +192,73 @@ enum NodeGeography {
         options: .caseInsensitive
     )
 
-    static func isInformational(_ raw: String) -> Bool {
-        let text = raw.precomposedStringWithCompatibilityMapping
-        return infoPattern.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
+    struct Metadata: Sendable, Equatable {
+        let isInformational: Bool
+        let estimatedPlace: NodePlace?
+        let listedRegion: Region
+        let short: String
+        let displayTitle: String
+        let rateMultiplier: Double?
     }
 
-    static func rateMultiplier(_ raw: String) -> Double? {
+    private static func isInformational(in normalized: String, range: NSRange) -> Bool {
+        infoPattern.firstMatch(in: normalized, range: range) != nil
+    }
+
+    static func isInformational(_ raw: String) -> Bool {
         let text = raw.precomposedStringWithCompatibilityMapping
-        let range = NSRange(location: 0, length: text.utf16.count)
+        return isInformational(in: text, range: NSRange(location: 0, length: text.utf16.count))
+    }
+
+    private static func rateMultiplier(in normalized: String, range: NSRange) -> Double? {
         for regex in multiplierPatterns {
-            guard let match = regex.firstMatch(in: text, range: range),
+            guard let match = regex.firstMatch(in: normalized, range: range),
                   match.numberOfRanges > 1,
-                  let group = Range(match.range(at: 1), in: text),
-                  let value = Double(text[group]),
+                  let group = Range(match.range(at: 1), in: normalized),
+                  let value = Double(normalized[group]),
                   value > 0, value <= 50 else { continue }
             return value
         }
         return nil
     }
 
-    static func estimate(name: String, type: String) -> NodePlace? {
-        guard type.lowercased() != "direct", !isInformational(name) else { return nil }
-        let normalized = name.precomposedStringWithCompatibilityMapping
-        let range = NSRange(location: 0, length: normalized.utf16.count)
+    static func rateMultiplier(_ raw: String) -> Double? {
+        let text = raw.precomposedStringWithCompatibilityMapping
+        return rateMultiplier(in: text, range: NSRange(location: 0, length: text.utf16.count))
+    }
+
+    private static func estimate(in normalized: String, range: NSRange) -> NodePlace? {
         let text = urlStripPattern.stringByReplacingMatches(in: normalized, range: range, withTemplate: " ")
         let city = cities.first(where: { $0.matches(text) }) ?? hub(for: text)
         return city.map { NodePlace(point:$0.point,label:$0.name,source:.estimated,region:$0.region) }
+    }
+
+    static func estimate(name: String, type: String) -> NodePlace? {
+        guard type.lowercased() != "direct" else { return nil }
+        let normalized = name.precomposedStringWithCompatibilityMapping
+        let range = NSRange(location: 0, length: normalized.utf16.count)
+        guard !isInformational(in: normalized, range: range) else { return nil }
+        return estimate(in: normalized, range: range)
+    }
+
+    static func classify(name: String, type: String) -> Metadata {
+        let isDirect = type.lowercased() == "direct"
+        let normalized = name.precomposedStringWithCompatibilityMapping
+        let range = NSRange(location: 0, length: normalized.utf16.count)
+        let informational = isInformational(in: normalized, range: range)
+        let estimatedPlace: NodePlace? = (!isDirect && !informational) ? estimate(in: normalized, range: range) : nil
+        let listedRegion: Region = estimatedPlace?.region ?? (isDirect ? .local : .other)
+        let short = clean(name, region: listedRegion)
+        let title = displayTitle(short)
+        let multiplier = rateMultiplier(in: normalized, range: range)
+        return Metadata(
+            isInformational: informational,
+            estimatedPlace: estimatedPlace,
+            listedRegion: listedRegion,
+            short: short,
+            displayTitle: title,
+            rateMultiplier: multiplier
+        )
     }
 
     private static func hub(for text: String) -> Landmark? {

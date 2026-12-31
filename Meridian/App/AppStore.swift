@@ -139,7 +139,7 @@ enum AppSheet: Identifiable {
         didSet { nodeCache.invalidateAlternatives() }
     }
     var hoveredID: String?
-    var ripple: (GeoCoord, Date)?
+    var ripple: MapRipple?
     var message: String?
     var issue: String?
     var sheet: AppSheet?
@@ -376,6 +376,7 @@ enum AppSheet: Identifiable {
         demoTimer?.cancel()
         messageTimer?.cancel()
         disconnectStreams()
+        await exitCache.flush()
         await manager.stop()
         return true
     }
@@ -551,7 +552,7 @@ enum AppSheet: Identifiable {
 
     func announce(_ node: FlightNode, smart: Bool, returnToOverview: Bool = false) {
         hoveredID = nil
-        ripple = node.location.map { ($0, Date()) }
+        ripple = node.location.map { MapRipple(coord: $0) }
         let delay = node.latency.map { " · \($0) ms" } ?? ""
         let title = smart ? "已锁定最优航线" : "航线切换"
         toast("\(title)  \(origin.name) → \(node.flag) \(node.displayTitle)\(delay)")
@@ -688,7 +689,10 @@ enum AppSheet: Identifiable {
 
 @Observable @MainActor final class Telemetry {
     var history = DemoData.history()
-    var links = DemoData.links
+    var links = DemoData.links {
+        didSet { hostGroups = HostFlowGroup.aggregate(links) }
+    }
+    private(set) var hostGroups: [HostFlowGroup] = HostFlowGroup.aggregate(DemoData.links)
     var logs = DemoData.logs
     var logRevision: UInt64 = 0
     var memory: Int64? = 58 * 1024 * 1024

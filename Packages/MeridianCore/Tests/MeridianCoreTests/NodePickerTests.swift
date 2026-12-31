@@ -328,7 +328,7 @@ struct NodePickerTests {
                 #expect(tail[idx - 1].id < tail[idx].id)
             }
         }
-        #expect(tail[firstFailed...].allSatisfy(\.latencyFailed))
+        #expect(tail[firstFailed...].allSatisfy { $0.latencyFailed })
 
         // Repeat 200 times across 500 nodes to verify determinism and O(N log N) performance stability.
         let expectedIDs = baseline.map(\.id)
