@@ -331,10 +331,11 @@ public final class MihomoClient: Sendable {
             additions[key] = computed
             return computed
         }
+        let newEntries = additions
         cache.withLock { state in
             guard !state.closed else { return }
-            if !additions.isEmpty {
-                state.metadata.merge(additions) { _, new in new }
+            if !newEntries.isEmpty {
+                state.metadata.merge(newEntries) { _, new in new }
             }
             state.latestCatalogue = graph
         }
