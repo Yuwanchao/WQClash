@@ -224,7 +224,7 @@ extension AppStore {
         node.acceptExit(value)
         nodes[index] = node
         if id == activeID, let point = node.location, oldPoint != point {
-            ripple = (point, Date())
+            ripple = MapRipple(coord: point)
         }
         if !areas.contains(region) { region = .all }
     }
@@ -239,7 +239,7 @@ extension AppStore {
         nodes[index] = node
         if id == activeID {
             nextLocationCheck = Date().addingTimeInterval(merged.ip != nil ? 1800 : 180)
-            if let point = node.location, oldPoint != point { ripple = (point,Date()) }
+            if let point = node.location, oldPoint != point { ripple = MapRipple(coord: point) }
         }
         if !areas.contains(region) { region = .all }
         await exitCache.record(merged,for:node,session:live.id)

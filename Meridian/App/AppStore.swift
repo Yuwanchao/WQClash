@@ -110,7 +110,7 @@ enum AppSheet: Identifiable {
     @ObservationIgnored let nodeSearch = NodeSearchIndex()
     var previousRouteID: String?
     var hoveredID: String?
-    var ripple: (GeoCoord, Date)?
+    var ripple: MapRipple?
     var message: String?
     var issue: String?
     var sheet: AppSheet?
@@ -463,7 +463,7 @@ enum AppSheet: Identifiable {
 
     func announce(_ node: FlightNode, smart: Bool, returnToOverview: Bool = false) {
         hoveredID = nil
-        ripple = node.location.map { ($0, Date()) }
+        ripple = node.location.map { MapRipple(coord: $0) }
         let delay = node.latency.map { " · \($0) ms" } ?? ""
         let title = smart ? "已锁定最优航线" : "航线切换"
         toast("\(title)  \(origin.name) → \(node.flag) \(node.displayTitle)\(delay)")
