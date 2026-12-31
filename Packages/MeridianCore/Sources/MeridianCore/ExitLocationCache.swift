@@ -29,6 +29,8 @@ public actor ExitLocationCache {
     private var profile: UUID?
     private var session: UUID?
     private var current: File?
+    private var dirty = false
+    private(set) var writeCount = 0
 
     public init(root: URL) { self.root = root }
 
@@ -54,6 +56,7 @@ public actor ExitLocationCache {
         profile = id
         self.session = session
         current = File(revision:revision,entries:[:])
+        dirty = false
         guard let bytes = try? PrivateFiles.read(url(id),limit:1_048_576),
               let file = try? JSONDecoder().decode(File.self,from:bytes),
               file.revision == revision else {
@@ -73,7 +76,7 @@ public actor ExitLocationCache {
         return restored
     }
 
-    public func record(_ value: Quality, for node: FlightNode, session: UUID) {
+    public func record(_ value: Quality, for node: FlightNode, session: UUID, persist shouldPersist: Bool = true) {
         guard session == self.session, let ip = value.ip, ExitProbe.isAddress(ip),
               let date = value.checkedAt else { return }
         guard value.exitPlace == nil || value.exitPlace?.source == .exit else { return }
@@ -86,10 +89,18 @@ public actor ExitLocationCache {
             // A successful IP check with no location invalidates older coordinates.
             current?.entries[k] = nil
         }
+        dirty = true
+        if shouldPersist { persist() }
+    }
+
+    public func flush(session: UUID? = nil) {
+        guard dirty else { return }
+        if let session, session != self.session { return }
         persist()
     }
 
     private func persist() {
+        dirty = false
         guard let profile, var file = current else { return }
         if file.entries.isEmpty {
             try? FileManager.default.removeItem(at:url(profile))
@@ -103,6 +114,7 @@ public actor ExitLocationCache {
         do {
             try PrivateFiles.directory(root)
             try PrivateFiles.write(JSONEncoder().encode(file),to:url(profile))
+            writeCount += 1
         } catch {
             // Persistence is optional. A failed write cannot invalidate a live result.
             try? FileManager.default.removeItem(at:url(profile))
@@ -110,7 +122,7 @@ public actor ExitLocationCache {
     }
 
     public func remove(profile id: UUID) {
-        if profile == id { profile = nil; session = nil; current = nil }
+        if profile == id { profile = nil; session = nil; current = nil; dirty = false }
         try? FileManager.default.removeItem(at:url(id))
     }
 }

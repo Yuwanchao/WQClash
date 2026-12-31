@@ -288,6 +288,7 @@ enum AppSheet: Identifiable {
         demoTimer?.cancel()
         messageTimer?.cancel()
         disconnectStreams()
+        await exitCache.flush()
         await manager.stop()
         return true
     }

@@ -193,7 +193,7 @@ extension AppStore {
 
                     switch outcome {
                     case .success(let result):
-                        await acceptExit(result, for: nodeID, live: live)
+                        await acceptExit(result, for: nodeID, live: live, persist: false)
                         guard !Task.isCancelled, routeRevision == start, session?.id == live.id else {
                             group.cancelAll()
                             return
@@ -206,6 +206,7 @@ extension AppStore {
                     scanning = (done, targets.count)
                 }
             }
+            await exitCache.flush(session: live.id)
             guard !Task.isCancelled, routeRevision == start else { return }
             toast("已定位 \(found) / \(targets.count) 条线路")
         }
@@ -229,7 +230,7 @@ extension AppStore {
         if !areas.contains(region) { region = .all }
     }
 
-    private func acceptExit(_ value: Quality, for id: String, live: LiveSession) async {
+    private func acceptExit(_ value: Quality, for id: String, live: LiveSession, persist: Bool = true) async {
         guard !Task.isCancelled, session?.id == live.id,
               let index = nodes.firstIndex(where:{ $0.id == id }) else { return }
         var node = nodes[index]
@@ -242,6 +243,6 @@ extension AppStore {
             if let point = node.location, oldPoint != point { ripple = (point,Date()) }
         }
         if !areas.contains(region) { region = .all }
-        await exitCache.record(merged,for:node,session:live.id)
+        await exitCache.record(merged,for:node,session:live.id,persist:persist)
     }
 }
