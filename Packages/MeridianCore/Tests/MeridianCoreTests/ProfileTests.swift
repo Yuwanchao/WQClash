@@ -15,6 +15,20 @@ private actor TestSource: SubscriptionSource {
     private(set) var latestURL: String?
 }
 
+private actor ProviderTestSource: SubscriptionSource {
+    private(set) var requested: [String] = []
+    func download(_ url: URL) async throws -> RemoteDocument {
+        RemoteDocument(yaml: ProfileTests.sample, info: nil)
+    }
+    func downloadProvider(_ url: URL) async throws -> Data {
+        requested.append(url.absoluteString)
+        if url.path.contains("rules") {
+            return Data("payload:\n  - DOMAIN-SUFFIX,example.test\n".utf8)
+        }
+        return Data("proxies:\n  - { name: Provider-Node, type: http, server: 127.0.0.1, port: 43809 }\n".utf8)
+    }
+}
+
 struct ProfileTests {
     @Test func doesNotTrustLocationsWrittenBySharedTunnels() async throws {
         let root = Fixtures.directory
@@ -92,7 +106,7 @@ struct ProfileTests {
     listeners:
       - {name: unwanted, type: mixed, port: 7895}
     hosts:
-      example.test: 127.0.0.1
+      example.test: 198.51.100.1
     proxies:
       - {name: 测试 A, type: http, server: 127.0.0.1, port: 43801}
       - {name: 测试 B, type: http, server: 127.0.0.1, port: 43802}
@@ -102,7 +116,7 @@ struct ProfileTests {
         let overlay = """
         mode: global
         hosts:
-          example2.test: 127.0.0.2
+          example2.test: 198.51.100.2
         rules:
           - DOMAIN-SUFFIX,example.test,DIRECT
           - MATCH,节点选择
@@ -259,5 +273,175 @@ struct ProfileTests {
             #expect(throws:MeridianError.invalidURL) { _ = try SecureSubscriptionSource.parse(value) }
         }
         #expect(try SecureSubscriptionSource.parse(" https://example.test/a?key=one%20two ").host == "example.test")
+    }
+
+    @Test func ssrfTargetsBlockedInHealthCheckGroupsHostsAndProviders() throws {
+        let blockedProbeURLs = [
+            "http://127.0.0.1:8080/check",
+            "https://127.0.0.1/check",
+            "https://localhost/check",
+            "https://192.168.1.1/check",
+            "https://10.0.0.1/check",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/check",
+            "https://user:secret@www.gstatic.com/generate_204",
+            "https://www.gstatic.com/generate_204#frag",
+            "http://evil.example/generate_204"
+        ]
+        for badURL in blockedProbeURLs {
+            let providerCheck = ProfileContent(yaml: """
+            proxy-providers:
+              p:
+                type: inline
+                health-check:
+                  enable: true
+                  url: "\(badURL)"
+                payload:
+                  - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+            """)
+            #expect(throws: MeridianError.unsupportedProfile, "Expected rejection for health-check.url \(badURL)") {
+                _ = try ConfigBuilder.count(providerCheck)
+            }
+
+            let groupCheck = ProfileContent(yaml: """
+            proxies:
+              - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+            proxy-groups:
+              - { name: Auto, type: url-test, proxies: [A], url: "\(badURL)", interval: 300 }
+            """)
+            #expect(throws: MeridianError.unsupportedProfile, "Expected rejection for proxy-groups[].url \(badURL)") {
+                _ = try ConfigBuilder.count(groupCheck)
+            }
+        }
+
+        let blockedProviderURLs = [
+            "https://user:secret@cdn.example.test/provider.yaml",
+            "https://cdn.example.test/provider.yaml#fragment",
+            "https://cdn.example.test/has space.yaml",
+            "http://cdn.example.test/provider.yaml",
+            "https://169.254.169.254/provider.yaml"
+        ]
+        for badURL in blockedProviderURLs {
+            let profile = ProfileContent(yaml: """
+            proxy-providers:
+              p:
+                type: http
+                url: "\(badURL)"
+            """)
+            #expect(throws: MeridianError.unsupportedProfile, "Expected rejection for provider url \(badURL)") {
+                _ = try ConfigBuilder.count(profile)
+            }
+        }
+
+        let blockedHosts = [
+            "example.test: 127.0.0.1",
+            "example.test: 192.168.1.10",
+            "example.test: 10.0.0.5",
+            "example.test: 169.254.169.254",
+            "example.test: '::1'",
+            "example.test: localhost",
+            "example.test: [198.51.100.1, 127.0.0.1]"
+        ]
+        for entry in blockedHosts {
+            let fromSub = ProfileContent(yaml: """
+            hosts:
+              \(entry)
+            proxies:
+              - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+            """)
+            #expect(throws: MeridianError.unsupportedProfile, "Expected rejection for hosts \(entry)") {
+                _ = try ConfigBuilder.count(fromSub)
+            }
+
+            let fromOverride = ProfileContent(
+                yaml: "proxies:\n  - { name: A, type: http, server: 127.0.0.1, port: 43801 }",
+                overrides: "hosts:\n  \(entry)"
+            )
+            #expect(throws: MeridianError.unsupportedProfile, "Expected rejection for override hosts \(entry)") {
+                _ = try ConfigBuilder.count(fromOverride)
+            }
+        }
+
+        let cleartextSafeProbes = ProfileContent(yaml: """
+        proxies:
+          - { name: A, type: http, server: 127.0.0.1, port: 43801 }
+        proxy-providers:
+          p:
+            type: inline
+            health-check:
+              enable: true
+              url: http://www.gstatic.com/generate_204
+            payload:
+              - { name: B, type: http, server: 127.0.0.1, port: 43802 }
+        proxy-groups:
+          - { name: Auto, type: url-test, proxies: [A], use: [p], url: http://cp.cloudflare.com/generate_204, interval: 300 }
+        """)
+        let built = try ConfigBuilder.build(profile: cleartextSafeProbes, mixedPort: 7907, controller: 55917, secret: "sec")
+        let root = try #require(try Yams.compose(yaml: built))
+        #expect(root["proxy-providers"]?["p"]?["health-check"]?["url"]?.string == "https://www.gstatic.com/generate_204")
+        #expect(root["proxy-groups"]?.sequence?.first?["url"]?.string == "https://cp.cloudflare.com/generate_204")
+    }
+
+    @Test func httpProvidersArePrefetchedAndMaterializedAsLocalFiles() async throws {
+        let yaml = """
+        proxy-providers:
+          hk:
+            type: http
+            url: https://cdn.example.test/proxies.yaml
+            interval: 3600
+            header:
+              Authorization: ["Bearer secret-token"]
+            health-check:
+              enable: true
+              url: http://cp.cloudflare.com/generate_204
+              interval: 600
+        rule-providers:
+          direct-rules:
+            type: http
+            behavior: classical
+            url: https://cdn.example.test/rules.yaml
+            interval: 86400
+        proxy-groups:
+          - { name: Select, type: select, use: [hk] }
+        rules:
+          - RULE-SET,direct-rules,DIRECT
+          - MATCH,Select
+        """
+        let unresolved = ProfileContent(yaml: yaml)
+        #expect(throws: MeridianError.unsupportedProfile) {
+            _ = try ConfigBuilder.build(profile: unresolved, mixedPort: 7907, controller: 55918,
+                                        secret: "sec", materializeProviders: true)
+        }
+
+        let source = ProviderTestSource()
+        let resolved = try await ConfigBuilder.resolveProviders(for: unresolved, using: source, forceRefresh: true)
+        let fetched = await source.requested
+        #expect(fetched == [
+            "https://cdn.example.test/proxies.yaml",
+            "https://cdn.example.test/rules.yaml"
+        ])
+        #expect(resolved.providers["./providers/proxy-providers-0.yaml"] != nil)
+        #expect(resolved.providers["./providers/rule-providers-0.yaml"] != nil)
+
+        let built = try ConfigBuilder.build(profile: resolved, mixedPort: 7907, controller: 55918,
+                                            secret: "sec", materializeProviders: true)
+        let root = try #require(try Yams.compose(yaml: built))
+        let hk = try #require(root["proxy-providers"]?["hk"])
+        #expect(hk["type"]?.string == "file")
+        #expect(hk["path"]?.string == "./providers/proxy-providers-0.yaml")
+        #expect(hk["url"] == nil && hk["interval"] == nil && hk["header"] == nil && hk["proxy"] == nil)
+        #expect(hk["health-check"]?["url"]?.string == "https://cp.cloudflare.com/generate_204")
+
+        let rules = try #require(root["rule-providers"]?["direct-rules"])
+        #expect(rules["type"]?.string == "file")
+        #expect(rules["path"]?.string == "./providers/rule-providers-0.yaml")
+        #expect(rules["url"] == nil && rules["interval"] == nil)
+
+        let vaultRoot = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: vaultRoot) }
+        let vault = ProfileVault(root: vaultRoot, executable: Fixtures.helper, source: source)
+        let record = try await vault.addLocal(name: "Provider Profile", yaml: yaml)
+        let savedContent = try await vault.content(record.id)
+        #expect(savedContent.providers.count == 2)
     }
 }

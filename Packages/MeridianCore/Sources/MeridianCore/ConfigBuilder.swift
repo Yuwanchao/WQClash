@@ -7,14 +7,31 @@ import Yams
 public struct ProfileContent: Sendable, Equatable {
     public let yaml: String
     public let overrides: String
-    public init(yaml: String, overrides: String = "") {
+    public let providers: [String: Data]
+    public init(yaml: String, overrides: String = "", providers: [String: Data] = [:]) {
         self.yaml = yaml
         self.overrides = overrides
+        self.providers = providers
     }
 }
 
 public enum ConfigBuilder {
     static let maximumBytes = 12 * 1024 * 1024
+    static let maximumProviders = 32
+    static let maximumTotalProviderBytes = maximumBytes * 4
+    private static let strippedHTTPProviderKeys: Set<String> = ["url", "interval", "header", "proxy", "type", "path"]
+    private static let upgradableProbeEndpoints: Set<String> = [
+        "www.gstatic.com/generate_204",
+        "gstatic.com/generate_204",
+        "cp.cloudflare.com/generate_204",
+        "connectivitycheck.gstatic.com/generate_204",
+        "www.google.com/generate_204"
+    ]
+
+    struct ProviderFetchRequest: Sendable, Equatable {
+        let relativePath: String
+        let url: URL
+    }
     private static let allowed: Set<String> = [
         "proxies","proxy-groups","proxy-providers","rule-providers","rules","sub-rules",
         "mode","log-level","hosts","ipv6","unified-delay","tcp-concurrent","global-client-fingerprint",
@@ -131,9 +148,73 @@ public enum ConfigBuilder {
         return .mapping(old)
     }
 
+    private static func validateProbeURL(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: SecureSubscriptionSource.invisibleCharacters)
+        if !trimmed.isEmpty,
+           !trimmed.contains(where: \.isWhitespace),
+           !trimmed.contains("#"),
+           var components = URLComponents(string: trimmed, encodingInvalidCharacters: true),
+           components.scheme?.lowercased() == "http",
+           components.user == nil,
+           components.password == nil,
+           components.fragment == nil,
+           components.query == nil,
+           components.port == nil || components.port == 80,
+           let host = components.host?.lowercased(),
+           upgradableProbeEndpoints.contains("\(host)\(components.path)") {
+            components.scheme = "https"
+            components.port = nil
+            if let upgraded = components.string,
+               let parsed = try? SecureSubscriptionSource.parse(upgraded) {
+                return parsed.absoluteString
+            }
+        }
+        guard let parsed = try? SecureSubscriptionSource.parse(raw) else {
+            throw MeridianError.unsupportedProfile
+        }
+        return parsed.absoluteString
+    }
+
+    private static func validateHosts(_ node: Node) throws {
+        guard let mapping = node.mapping else { throw MeridianError.unsupportedProfile }
+        for (_, value) in mapping {
+            if let target = value.string {
+                guard !SecureSubscriptionSource.isBlockedHost(target) else {
+                    throw MeridianError.unsupportedProfile
+                }
+            } else if let targets = value.sequence {
+                guard !targets.isEmpty else { throw MeridianError.unsupportedProfile }
+                for item in targets {
+                    guard let target = item.string,
+                          !SecureSubscriptionSource.isBlockedHost(target) else {
+                        throw MeridianError.unsupportedProfile
+                    }
+                }
+            } else {
+                throw MeridianError.unsupportedProfile
+            }
+        }
+    }
+
+    private static func materializedFileProvider(_ provider: Node, path: String) -> Node {
+        var pairs: [(Node, Node)] = [
+            (Node("type"), Node("file")),
+            (Node("path"), Node(path))
+        ]
+        if let mapping = provider.mapping {
+            for (key, value) in mapping {
+                if let name = key.string?.lowercased(), strippedHTTPProviderKeys.contains(name) {
+                    continue
+                }
+                pairs.append((key, value))
+            }
+        }
+        return Node(pairs)
+    }
+
     /// Build a new top-level mapping rather than mutating untrusted listener settings.
     /// Fields like external-controller-unix, listeners and external-ui are never copied.
-    private static func merged(_ profile: ProfileContent) throws -> Node {
+    private static func merged(_ profile: ProfileContent, materializeProviders: Bool = false) throws -> Node {
         let root = try parse(profile.yaml)
         let entries: [(Node,Node)] = (root.mapping?.compactMap { pair in
             guard let key = pair.key.string, allowed.contains(key) else { return nil }
@@ -143,26 +224,63 @@ public enum ConfigBuilder {
         let proxies = result["proxies"]?.sequence
         let providers = result["proxy-providers"]?.mapping
         guard (proxies?.count ?? 0) > 0 || (providers?.count ?? 0) > 0 else { throw MeridianError.invalidSubscription }
+        if let hosts = result["hosts"] {
+            try validateHosts(hosts)
+        }
+        var httpProviderCount = 0
         for kind in ["proxy-providers","rule-providers"] {
             guard let existing = result[kind] else { continue }
             guard let entries = existing.mapping else { throw MeridianError.invalidSubscription }
             var restricted = [(Node,Node)]()
             for (offset, pair) in entries.enumerated() {
                 var provider = pair.value
+                guard provider.mapping != nil else { throw MeridianError.unsupportedProfile }
                 guard let type = provider["type"]?.string?.lowercased(), type == "http" || type == "inline" else {
                     throw MeridianError.unsupportedProfile
                 }
+                if var healthCheck = provider["health-check"] {
+                    guard healthCheck.mapping != nil else { throw MeridianError.unsupportedProfile }
+                    if let urlNode = healthCheck["url"] {
+                        guard let rawURL = urlNode.string else { throw MeridianError.unsupportedProfile }
+                        healthCheck["url"] = Node(try validateProbeURL(rawURL))
+                        provider["health-check"] = healthCheck
+                    }
+                }
                 if type == "http" {
-                    guard let url = provider["url"]?.string, let components = URLComponents(string:url),
-                          components.scheme?.lowercased() == "https",
-                          let host = components.host, !SecureSubscriptionSource.isBlockedHost(host) else {
+                    httpProviderCount += 1
+                    guard httpProviderCount <= maximumProviders else { throw MeridianError.unsupportedProfile }
+                    guard let rawURL = provider["url"]?.string,
+                          let parsedURL = try? SecureSubscriptionSource.parse(rawURL) else {
                         throw MeridianError.unsupportedProfile
                     }
-                    provider["path"] = Node("./providers/\(kind)-\(offset).yaml")
+                    let relativePath = "./providers/\(kind)-\(offset).yaml"
+                    if materializeProviders {
+                        guard profile.providers[relativePath] != nil else {
+                            throw MeridianError.unsupportedProfile
+                        }
+                        provider = materializedFileProvider(provider, path: relativePath)
+                    } else {
+                        provider["url"] = Node(parsedURL.absoluteString)
+                        provider["path"] = Node(relativePath)
+                    }
                 } else if provider["path"] != nil { throw MeridianError.unsupportedProfile }
                 restricted.append((pair.key,provider))
             }
             result[kind] = Node(restricted)
+        }
+        if let existingGroups = result["proxy-groups"] {
+            guard let groupSequence = existingGroups.sequence else { throw MeridianError.invalidSubscription }
+            var sanitizedGroups: [Node] = []
+            sanitizedGroups.reserveCapacity(groupSequence.count)
+            for var group in groupSequence {
+                guard group.mapping != nil else { throw MeridianError.invalidSubscription }
+                if let urlNode = group["url"] {
+                    guard let rawURL = urlNode.string else { throw MeridianError.unsupportedProfile }
+                    group["url"] = Node(try validateProbeURL(rawURL))
+                }
+                sanitizedGroups.append(group)
+            }
+            result["proxy-groups"] = Node(sanitizedGroups)
         }
         // A node-only subscription needs a selector and a default route.
         if result["proxy-groups"]?.sequence?.isEmpty != false {
@@ -180,6 +298,51 @@ public enum ConfigBuilder {
         return result
     }
 
+    static func httpProviderRequests(_ profile: ProfileContent) throws -> [ProviderFetchRequest] {
+        let node = try merged(profile, materializeProviders: false)
+        var requests: [ProviderFetchRequest] = []
+        for kind in ["proxy-providers", "rule-providers"] {
+            guard let entries = node[kind]?.mapping else { continue }
+            for (offset, pair) in entries.enumerated() {
+                let provider = pair.value
+                guard provider["type"]?.string?.lowercased() == "http",
+                      let rawURL = provider["url"]?.string,
+                      let url = try? SecureSubscriptionSource.parse(rawURL) else {
+                    continue
+                }
+                requests.append(ProviderFetchRequest(
+                    relativePath: "./providers/\(kind)-\(offset).yaml",
+                    url: url
+                ))
+            }
+        }
+        return requests
+    }
+
+    static func resolveProviders(for profile: ProfileContent, using source: any SubscriptionSource,
+                                 forceRefresh: Bool = false) async throws -> ProfileContent {
+        let requests = try httpProviderRequests(profile)
+        guard !requests.isEmpty else {
+            return ProfileContent(yaml: profile.yaml, overrides: profile.overrides)
+        }
+        var resolved: [String: Data] = [:]
+        var totalBytes = 0
+        for request in requests {
+            try Task.checkCancellation()
+            let data: Data
+            if !forceRefresh, let existing = profile.providers[request.relativePath] {
+                data = existing
+            } else {
+                data = try await source.downloadProvider(request.url)
+            }
+            guard data.count <= maximumBytes else { throw MeridianError.oversized }
+            totalBytes += data.count
+            guard totalBytes <= maximumTotalProviderBytes else { throw MeridianError.oversized }
+            resolved[request.relativePath] = data
+        }
+        return ProfileContent(yaml: profile.yaml, overrides: profile.overrides, providers: resolved)
+    }
+
     static func count(_ profile: ProfileContent) throws -> Int {
         let node = try merged(profile)
         return node["proxies"]?.sequence?.count ?? 0
@@ -187,10 +350,10 @@ public enum ConfigBuilder {
 
     static func build(profile: ProfileContent, mixedPort: UInt16, controller: UInt16, secret: String,
                       mode: RouteMode? = nil, exitChannel: ExitChannel? = nil,
-                      exitChannels: [ExitChannel] = []) throws -> String {
+                      exitChannels: [ExitChannel] = [], materializeProviders: Bool = false) throws -> String {
         guard LocalEndpoint.allowed(mixedPort), LocalEndpoint.allowed(controller), controller != mixedPort,
               !secret.isEmpty else { throw MeridianError.unsafeConfiguration }
-        var node = try merged(profile)
+        var node = try merged(profile, materializeProviders: materializeProviders)
         let allChannels = exitChannels.isEmpty ? (exitChannel.map { [$0] } ?? []) : exitChannels
         if !allChannels.isEmpty {
             var usedPorts: Set<UInt16> = [mixedPort, controller]

@@ -71,20 +71,23 @@ public actor ProfileVault {
         var subscriptionURL: String?
         var selections: [String: String]
         var selectedMode: RouteMode?
-        var content: ProfileContent { ProfileContent(yaml:yaml, overrides:overrides) }
+        var providers: [String: Data]
+        var content: ProfileContent { ProfileContent(yaml:yaml, overrides:overrides, providers:providers) }
 
         enum CodingKeys: String, CodingKey {
-            case record, yaml, overrides, subscriptionURL, selections, selectedMode
+            case record, yaml, overrides, subscriptionURL, selections, selectedMode, providers
         }
 
         init(record: ProfileRecord, yaml: String, overrides: String, subscriptionURL: String?,
-             selections: [String: String] = [:], selectedMode: RouteMode? = nil) {
+             selections: [String: String] = [:], selectedMode: RouteMode? = nil,
+             providers: [String: Data] = [:]) {
             self.record = record
             self.yaml = yaml
             self.overrides = overrides
             self.subscriptionURL = subscriptionURL
             self.selections = selections
             self.selectedMode = selectedMode
+            self.providers = providers
         }
 
         init(from decoder: Decoder) throws {
@@ -95,6 +98,7 @@ public actor ProfileVault {
             subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL)
             selections = try c.decodeIfPresent([String: String].self, forKey: .selections) ?? [:]
             selectedMode = try c.decodeIfPresent(RouteMode.self, forKey: .selectedMode)
+            providers = try c.decodeIfPresent([String: Data].self, forKey: .providers) ?? [:]
         }
     }
 
@@ -160,18 +164,22 @@ public actor ProfileVault {
     }
 
     /// Match the real executable before the new profile/overlay can replace the last good copy.
-    private func validate(_ item: Saved) async throws -> Saved {
+    private func validate(_ item: Saved, refreshProviders: Bool = false) async throws -> Saved {
         try Task.checkCancellation()
         var item = item
         item.record.count = try ConfigBuilder.count(item.content)
         item.record.hasOverrides = ConfigBuilder.hasEffectiveOverrides(item.overrides)
+        let resolved = try await ConfigBuilder.resolveProviders(for: item.content, using: source,
+                                                                forceRefresh: refreshProviders)
+        item.providers = resolved.providers
         try PrivateFiles.directory(root)
         let runtime = try CoreRuntime(root:root,executable:executable,geo:true)
         defer { runtime.discard() }
+        try runtime.writeProviders(item.providers)
         let port = try LocalEndpoint.freePort()
         let controller = try LocalEndpoint.freePort(excluding:[port])
         let yaml = try ConfigBuilder.build(profile:item.content, mixedPort:port, controller:controller,
-                                           secret:UUID().uuidString)
+                                           secret:UUID().uuidString, materializeProviders:true)
         try PrivateFiles.write(Data(yaml.utf8),to:runtime.file)
         try await runtime.validate()
         try Task.checkCancellation()
@@ -193,7 +201,8 @@ public actor ProfileVault {
                                    remote:url != nil, count:0, updated:.now)
         record.updateQuota(document.info)
         let item = try await validate(Saved(record:record, yaml:document.yaml, overrides:"",
-                                            subscriptionURL:url?.absoluteString))
+                                            subscriptionURL:url?.absoluteString),
+                                      refreshProviders:true)
         try save(item)
         return item.record
     }
@@ -243,15 +252,18 @@ public actor ProfileVault {
             item.record.updateQuota(fresh.info)
         }
         item.record.updated = .now
-        try save(try await validate(item))
+        try save(try await validate(item, refreshProviders:true))
     }
 
     public func setOverrides(_ text: String, for id: UUID) async throws {
         guard writing.insert(id).inserted else { throw MeridianError.staleSelection }
         defer { writing.remove(id) }
         var item = try read(id)
+        let previousRequests = try? ConfigBuilder.httpProviderRequests(item.content)
         item.overrides = text
-        try save(try await validate(item))
+        let nextRequests = try ConfigBuilder.httpProviderRequests(item.content)
+        let providersChanged = previousRequests != nextRequests
+        try save(try await validate(item, refreshProviders:providersChanged))
     }
 
     public func delete(_ id: UUID) throws {

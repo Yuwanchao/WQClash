@@ -108,6 +108,24 @@ struct CoreRuntime: Sendable {
         try? FileManager.default.removeItem(at:folder)
     }
 
+    func writeProviders(_ providers: [String: Data]) throws {
+        guard !providers.isEmpty else { return }
+        let directory = folder.appendingPathComponent("providers")
+        try PrivateFiles.directory(directory)
+        for (relativePath, data) in providers {
+            guard relativePath.hasPrefix("./providers/") else { throw MeridianError.unsupportedProfile }
+            let name = String(relativePath.dropFirst("./providers/".count))
+            guard !name.isEmpty,
+                  !name.contains("/"),
+                  !name.contains("\\"),
+                  !name.contains(".."),
+                  name != "." else {
+                throw MeridianError.unsupportedProfile
+            }
+            try PrivateFiles.write(data, to: directory.appendingPathComponent(name))
+        }
+    }
+
     func spawn(test: Bool) throws -> Process {
         let process = Process()
         let guardURL = executable.deletingLastPathComponent().appendingPathComponent("meridian-runner")

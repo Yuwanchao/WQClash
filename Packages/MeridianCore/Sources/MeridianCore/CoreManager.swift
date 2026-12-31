@@ -85,6 +85,7 @@ public actor CoreManager {
     private let root: URL
     private let executable: URL
     private let port: UInt16
+    private let source: any SubscriptionSource
     private var active: Running?
     private var starting = false
     private var waitingForStartup: [CheckedContinuation<Void,Never>] = []
@@ -116,9 +117,14 @@ public actor CoreManager {
             return result
         }
     public init(root: URL, executable: URL, port: UInt16 = LocalEndpoint.defaultPort) {
+        self.init(root: root, executable: executable, port: port, source: SecureSubscriptionSource())
+    }
+
+    init(root: URL, executable: URL, port: UInt16 = LocalEndpoint.defaultPort, source: any SubscriptionSource) {
         self.root = root
         self.executable = executable
         self.port = port
+        self.source = source
     }
 
     public var isRunning: Bool { active?.process.isRunning == true }
@@ -162,8 +168,11 @@ public actor CoreManager {
         var child: Process?
         do {
             try check(epoch)
-            let yaml = try ConfigBuilder.build(profile:profile, mixedPort:port, controller:controller, secret:token,
-                                               mode:mode, exitChannels:channels)
+            let resolved = try await ConfigBuilder.resolveProviders(for: profile, using: source, forceRefresh: false)
+            try check(epoch)
+            try runtime.writeProviders(resolved.providers)
+            let yaml = try ConfigBuilder.build(profile:resolved, mixedPort:port, controller:controller, secret:token,
+                                               mode:mode, exitChannels:channels, materializeProviders:true)
             try PrivateFiles.write(Data(yaml.utf8),to:runtime.file)
             try await runtime.validate()
             try check(epoch)
@@ -175,8 +184,8 @@ public actor CoreManager {
                 controller = try LocalEndpoint.freePort(excluding:[port])
                 channels = try Self.allocateChannels(count: 6, excluding: [port, controller])
                 client = try MihomoClient(port:controller,token:token,exitChannels:channels)
-                let rebound = try ConfigBuilder.build(profile:profile, mixedPort:port, controller:controller, secret:token,
-                                                      mode:mode, exitChannels:channels)
+                let rebound = try ConfigBuilder.build(profile:resolved, mixedPort:port, controller:controller, secret:token,
+                                                      mode:mode, exitChannels:channels, materializeProviders:true)
                 try PrivateFiles.write(Data(rebound.utf8),to:runtime.file)
             }
             let process = try runtime.spawn(test:false)

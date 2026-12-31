@@ -9,6 +9,14 @@ struct RemoteDocument: Sendable {
 
 protocol SubscriptionSource: Sendable {
     func download(_ url: URL) async throws -> RemoteDocument
+    func downloadProvider(_ url: URL) async throws -> Data
+}
+
+extension SubscriptionSource {
+    func downloadProvider(_ url: URL) async throws -> Data {
+        let document = try await download(url)
+        return Data(document.yaml.utf8)
+    }
 }
 
 private final class SubscriptionFetchDelegate: NSObject, URLSessionDataDelegate, Sendable {
@@ -148,7 +156,7 @@ private final class SubscriptionFetchDelegate: NSObject, URLSessionDataDelegate,
 }
 
 struct SecureSubscriptionSource: SubscriptionSource {
-    private static let invisibleCharacters = CharacterSet.whitespacesAndNewlines
+    static let invisibleCharacters = CharacterSet.whitespacesAndNewlines
         .union(CharacterSet(charactersIn: "\u{200B}\u{200C}\u{200D}\u{FEFF}"))
 
     static func sanitizeUserInput(_ raw: String) -> (address: String, fragmentName: String?) {
@@ -282,9 +290,21 @@ struct SecureSubscriptionSource: SubscriptionSource {
     }
 
     func download(_ url: URL) async throws -> RemoteDocument {
+        let (data, http) = try await downloadRaw(url)
+        guard let raw = String(data: data, encoding: .utf8) else { throw MeridianError.invalidYAML }
+        let yaml = try Self.decodePayload(raw)
+        return RemoteDocument(yaml: yaml, info: http.value(forHTTPHeaderField: "subscription-userinfo"))
+    }
+
+    func downloadProvider(_ url: URL) async throws -> Data {
+        let (data, _) = try await downloadRaw(url)
+        return data
+    }
+
+    private func downloadRaw(_ url: URL) async throws -> (Data, HTTPURLResponse) {
         let safe = try Self.parse(url.absoluteString)
         do {
-            return try await fetch(safe, direct: false)
+            return try await fetchRaw(safe, direct: false)
         } catch let firstError where !Task.isCancelled {
             let shouldRetryDirect: Bool
             if let urlError = firstError as? URLError {
@@ -302,7 +322,7 @@ struct SecureSubscriptionSource: SubscriptionSource {
             }
             guard shouldRetryDirect else { throw firstError }
             do {
-                return try await fetch(safe, direct: true)
+                return try await fetchRaw(safe, direct: true)
             } catch {
                 if case MeridianError.status = firstError, error is URLError {
                     throw firstError
@@ -312,7 +332,7 @@ struct SecureSubscriptionSource: SubscriptionSource {
         }
     }
 
-    private func fetch(_ url: URL, direct: Bool) async throws -> RemoteDocument {
+    private func fetchRaw(_ url: URL, direct: Bool) async throws -> (Data, HTTPURLResponse) {
         let config = URLSessionConfiguration.ephemeral
         if direct { config.connectionProxyDictionary = [:] }
         config.urlCache = nil
@@ -330,8 +350,6 @@ struct SecureSubscriptionSource: SubscriptionSource {
         let (data, response) = try await delegate.perform(with: session, request: request)
         guard let http = response as? HTTPURLResponse else { throw MeridianError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else { throw MeridianError.status(http.statusCode) }
-        guard let raw = String(data: data, encoding: .utf8) else { throw MeridianError.invalidYAML }
-        let yaml = try Self.decodePayload(raw)
-        return RemoteDocument(yaml: yaml, info: http.value(forHTTPHeaderField: "subscription-userinfo"))
+        return (data, http)
     }
 }
