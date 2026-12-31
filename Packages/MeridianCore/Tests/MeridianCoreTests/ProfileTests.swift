@@ -17,6 +17,83 @@ private actor TestSource: SubscriptionSource {
     private(set) var latestURL: String?
 }
 
+private actor DelayedTestSource: SubscriptionSource {
+    enum Behavior: Sendable {
+        case succeed(yaml: String, delay: Duration)
+        case fail(error: any Error, delay: Duration)
+    }
+
+    private var defaultDelay: Duration
+    private var defaultYAML: String
+    private var behaviors: [String: Behavior] = [:]
+    private(set) var active = 0
+    private(set) var peak = 0
+    private(set) var startedCount = 0
+    private var startedTarget: Int?
+    private var startedContinuation: CheckedContinuation<Void, Never>?
+
+    init(defaultDelay: Duration = .zero, defaultYAML: String = ProfileTests.sample) {
+        self.defaultDelay = defaultDelay
+        self.defaultYAML = defaultYAML
+    }
+
+    func setDefaultDelay(_ delay: Duration) {
+        defaultDelay = delay
+    }
+
+    func setBehavior(_ behavior: Behavior, for url: String) {
+        behaviors[url] = behavior
+    }
+
+    func resetMetrics() {
+        active = 0
+        peak = 0
+        startedCount = 0
+    }
+
+    func waitForStartedCount(_ target: Int) async {
+        if startedCount >= target { return }
+        await withCheckedContinuation { continuation in
+            if startedCount >= target {
+                continuation.resume()
+            } else {
+                startedTarget = target
+                startedContinuation = continuation
+            }
+        }
+    }
+
+    func download(_ url: URL) async throws -> RemoteDocument {
+        let key = url.absoluteString
+        let behavior = behaviors[key] ?? .succeed(yaml: defaultYAML, delay: defaultDelay)
+        startedCount += 1
+        active += 1
+        if active > peak { peak = active }
+        if let target = startedTarget, startedCount >= target, let continuation = startedContinuation {
+            startedTarget = nil
+            startedContinuation = nil
+            continuation.resume()
+        }
+        defer { active -= 1 }
+
+        switch behavior {
+        case .succeed(let yaml, let delay):
+            if delay > .zero {
+                try await Task.sleep(for: delay)
+            }
+            return RemoteDocument(
+                yaml: yaml,
+                info: "upload=1073741824; download=2147483648; total=10737418240; expire=2000000000"
+            )
+        case .fail(let error, let delay):
+            if delay > .zero {
+                try await Task.sleep(for: delay)
+            }
+            throw error
+        }
+    }
+}
+
 struct ProfileTests {
     @Test func doesNotTrustLocationsWrittenBySharedTunnels() async throws {
         let root = Fixtures.directory
@@ -81,6 +158,131 @@ struct ProfileTests {
         await reload.record(value,for:node,session:next)
         await reload.remove(profile:id)
         #expect(!FileManager.default.fileExists(atPath:path.path))
+    }
+
+    @Test func bufferedExitCacheWritesOnceAndMatchesImmediatePersistence() async throws {
+        struct CachedEntry: Decodable, Equatable {
+            let place: NodePlace
+            let date: Date
+        }
+        struct CachedFile: Decodable, Equatable {
+            let revision: Data
+            let entries: [String: CachedEntry]
+        }
+
+        let bufferedRoot = Fixtures.directory
+        let immediateRoot = Fixtures.directory
+        defer {
+            try? FileManager.default.removeItem(at: bufferedRoot)
+            try? FileManager.default.removeItem(at: immediateRoot)
+        }
+
+        let id = UUID(), session = UUID()
+        let profile = ProfileContent(yaml: Self.sample)
+        let cities = [
+            ("JP", "Tokyo"), ("JP", "Osaka"), ("US", "San Jose"), ("US", "Los Angeles"),
+            ("SG", "Singapore"), ("HK", "Hong Kong"), ("GB", "London"), ("DE", "Frankfurt")
+        ]
+        var samples: [(FlightNode, Quality)] = []
+        samples.reserveCapacity(cities.count)
+        for (index, item) in cities.enumerated() {
+            let node = FlightNode.live("batch-node-\(index)", type: "Vless", latency: nil)
+            let json = #"{"ip":"192.0.2.\#(index + 10)","countryCode":"\#(item.0)","city":"\#(item.1)"}"#
+            let quality = try ExitProbe.combine(pure: Data(json.utf8), coffee: nil)
+            samples.append((node, quality))
+        }
+        let nodes = samples.map(\.0)
+
+        let buffered = ExitLocationCache(root: bufferedRoot)
+        let immediate = ExitLocationCache(root: immediateRoot)
+        _ = await buffered.restore(profile: id, session: session, content: profile, nodes: nodes)
+        _ = await immediate.restore(profile: id, session: session, content: profile, nodes: nodes)
+
+        let bufferedPath = bufferedRoot.appendingPathComponent(id.uuidString + ".json")
+        let immediatePath = immediateRoot.appendingPathComponent(id.uuidString + ".json")
+
+        for (node, quality) in samples {
+            await buffered.record(quality, for: node, session: session, persist: false)
+        }
+        #expect(!FileManager.default.fileExists(atPath: bufferedPath.path))
+        #expect(await buffered.writeCount == 0)
+
+        await buffered.flush(session: session)
+        #expect(FileManager.default.fileExists(atPath: bufferedPath.path))
+        #expect(await buffered.writeCount == 1)
+        #expect(try FileManager.default.attributesOfItem(atPath: bufferedPath.path)[.posixPermissions] as? Int == 0o600)
+
+        // Calling flush again when clean must not perform a redundant disk write.
+        await buffered.flush(session: session)
+        #expect(await buffered.writeCount == 1)
+
+        for (node, quality) in samples {
+            await immediate.record(quality, for: node, session: session)
+        }
+        #expect(await immediate.writeCount == samples.count)
+
+        let bufferedFile = try JSONDecoder().decode(CachedFile.self, from: Data(contentsOf: bufferedPath))
+        let immediateFile = try JSONDecoder().decode(CachedFile.self, from: Data(contentsOf: immediatePath))
+        #expect(bufferedFile == immediateFile)
+
+        let reloadedBuffered = await ExitLocationCache(root: bufferedRoot)
+            .restore(profile: id, session: UUID(), content: profile, nodes: nodes)
+        let reloadedImmediate = await ExitLocationCache(root: immediateRoot)
+            .restore(profile: id, session: UUID(), content: profile, nodes: nodes)
+        #expect(reloadedBuffered.count == samples.count)
+        #expect(reloadedBuffered == reloadedImmediate)
+    }
+
+    @Test func bufferedExitCacheHonorsSessionMismatchDirtyResetAndEmptyRemoval() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let id = UUID(), session = UUID(), wrongSession = UUID()
+        let profile = ProfileContent(yaml: Self.sample)
+        let node = FlightNode.live("buffered-session-node", type: "Vless", latency: nil)
+        let value = try ExitProbe.combine(
+            pure: Data(#"{"ip":"192.0.2.5","countryCode":"JP","city":"Tokyo"}"#.utf8),
+            coffee: nil
+        )
+        let path = root.appendingPathComponent(id.uuidString + ".json")
+        let store = ExitLocationCache(root: root)
+
+        _ = await store.restore(profile: id, session: session, content: profile, nodes: [node])
+        await store.record(value, for: node, session: session, persist: false)
+        #expect(!FileManager.default.fileExists(atPath: path.path))
+        #expect(await store.writeCount == 0)
+
+        // Mismatched session must neither persist nor clear the dirty flag.
+        await store.flush(session: wrongSession)
+        #expect(!FileManager.default.fileExists(atPath: path.path))
+        #expect(await store.writeCount == 0)
+
+        await store.flush(session: session)
+        #expect(FileManager.default.fileExists(atPath: path.path))
+        #expect(await store.writeCount == 1)
+
+        // Buffered invalidation removes the cache file only on flush().
+        await store.record(Quality(ip: "192.0.2.6", checkedAt: .now), for: node, session: session, persist: false)
+        #expect(FileManager.default.fileExists(atPath: path.path))
+        await store.flush()
+        #expect(!FileManager.default.fileExists(atPath: path.path))
+        await store.flush()
+        #expect(await store.writeCount == 1)
+
+        // restore() clears dirty so stale buffered updates never leak into a new session.
+        await store.record(value, for: node, session: session, persist: false)
+        let nextSession = UUID()
+        _ = await store.restore(profile: id, session: nextSession, content: profile, nodes: [node])
+        await store.flush(session: nextSession)
+        #expect(!FileManager.default.fileExists(atPath: path.path))
+        #expect(await store.writeCount == 1)
+
+        // remove() clears dirty and removes any backing file.
+        await store.record(value, for: node, session: nextSession, persist: false)
+        await store.remove(profile: id)
+        await store.flush()
+        #expect(!FileManager.default.fileExists(atPath: path.path))
+        #expect(await store.writeCount == 1)
     }
 
     static let sample = """
@@ -445,7 +647,6 @@ struct ProfileTests {
         #expect(!FileManager.default.fileExists(atPath: overridesURL.path))
 
         try await vault.saveSelectionState(selections: ["节点选择": "测试 B"], mode: .global, for: id)
-
         #expect(FileManager.default.fileExists(atPath: yamlURL.path))
         #expect(FileManager.default.fileExists(atPath: overridesURL.path))
         for url in [jsonURL, yamlURL, overridesURL] {
@@ -549,5 +750,133 @@ struct ProfileTests {
         }
         #expect(totalBytesWritten < 20 * 4096)
         print("[ProfileVault Benchmark] 5x2MiB profiles: 20x saveSelectionState=\(saveElapsed) (\(totalBytesWritten) B written), 20x list=\(listElapsed)")
+    }
+
+    @Test func refreshAllRunsConcurrentlyWithinBoundAndImprovesLatency() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = DelayedTestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+
+        var ids: [UUID] = []
+        for index in 0..<6 {
+            let record = try await vault.addRemote(
+                name: "远程-\(index)",
+                address: "https://example.invalid/sub-\(index)"
+            )
+            ids.append(record.id)
+        }
+
+        await source.setDefaultDelay(.milliseconds(200))
+        await source.resetMetrics()
+        let boundedResult = await vault.refreshAll(ids, maxConcurrency: 3)
+        #expect(boundedResult.firstError == nil)
+        #expect(boundedResult.updatedIDs == Set(ids))
+        let boundedPeak = await source.peak
+        #expect(boundedPeak > 1 && boundedPeak <= 3)
+
+        let fourIDs = Array(ids.prefix(4))
+        await source.resetMetrics()
+        let sequentialStart = ContinuousClock.now
+        let sequentialResult = await vault.refreshAll(fourIDs, maxConcurrency: 1)
+        let sequentialElapsed = ContinuousClock.now - sequentialStart
+        #expect(sequentialResult.firstError == nil)
+        #expect(sequentialResult.updatedIDs == Set(fourIDs))
+        #expect(await source.peak == 1)
+        #expect(sequentialElapsed >= .milliseconds(800))
+
+        await source.resetMetrics()
+        let concurrentStart = ContinuousClock.now
+        let concurrentResult = await vault.refreshAll(fourIDs, maxConcurrency: 4)
+        let concurrentElapsed = ContinuousClock.now - concurrentStart
+        #expect(concurrentResult.firstError == nil)
+        #expect(concurrentResult.updatedIDs == Set(fourIDs))
+        let concurrentPeak = await source.peak
+        #expect(concurrentPeak > 1 && concurrentPeak <= 4)
+        #expect(concurrentElapsed < sequentialElapsed)
+    }
+
+    @Test func refreshAllDeduplicatesRepeatedIDsPreservingOrder() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = DelayedTestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+
+        let first = try await vault.addRemote(name: "订阅 A", address: "https://example.invalid/dup-a")
+        let second = try await vault.addRemote(name: "订阅 B", address: "https://example.invalid/dup-b")
+
+        await source.setDefaultDelay(.milliseconds(50))
+        await source.resetMetrics()
+        let result = await vault.refreshAll([first.id, second.id, first.id, second.id], maxConcurrency: 4)
+        #expect(result.firstError == nil)
+        #expect(result.updatedIDs == Set([first.id, second.id]))
+        #expect(await source.startedCount == 2)
+    }
+
+    @Test func refreshAllHandlesPartialFailureAndSelectsFirstErrorByInputOrder() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = DelayedTestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+
+        let urls = (0..<4).map { "https://example.invalid/partial-\($0)" }
+        var ids: [UUID] = []
+        for (index, url) in urls.enumerated() {
+            let record = try await vault.addRemote(name: "部分-\(index)", address: url)
+            ids.append(record.id)
+        }
+
+        let updatedYAML = """
+        proxies:
+          - {name: 更新 A, type: http, server: 127.0.0.1, port: 43811}
+          - {name: 更新 B, type: http, server: 127.0.0.1, port: 43812}
+        """
+
+        await source.setBehavior(.succeed(yaml: updatedYAML, delay: .milliseconds(20)), for: urls[0])
+        await source.setBehavior(.succeed(yaml: "proxies: [", delay: .milliseconds(120)), for: urls[1])
+        await source.setBehavior(.succeed(yaml: updatedYAML, delay: .milliseconds(20)), for: urls[2])
+        await source.setBehavior(.fail(error: MeridianError.status(502), delay: .milliseconds(10)), for: urls[3])
+
+        let result = await vault.refreshAll(ids, maxConcurrency: 4)
+        #expect(result.updatedIDs == Set([ids[0], ids[2]]))
+        #expect(result.firstError as? MeridianError == .invalidYAML)
+        #expect(try await vault.content(ids[0]).yaml == updatedYAML)
+        #expect(try await vault.content(ids[1]).yaml == Self.sample)
+        #expect(try await vault.content(ids[2]).yaml == updatedYAML)
+        #expect(try await vault.content(ids[3]).yaml == Self.sample)
+    }
+
+    @Test func refreshAllCancellationStopsSchedulingAndClearsWritingSet() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = DelayedTestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+
+        var ids: [UUID] = []
+        for index in 0..<6 {
+            let record = try await vault.addRemote(
+                name: "取消-\(index)",
+                address: "https://example.invalid/cancel-\(index)"
+            )
+            ids.append(record.id)
+        }
+        let targetIDs = ids
+
+        await source.setDefaultDelay(.seconds(5))
+        await source.resetMetrics()
+
+        let task = Task {
+            await vault.refreshAll(targetIDs, maxConcurrency: 2)
+        }
+        await source.waitForStartedCount(2)
+        task.cancel()
+        _ = await task.value
+
+        #expect(await source.startedCount == 2)
+        #expect(await vault.activeWriteCount == 0)
+
+        await source.setDefaultDelay(.zero)
+        try await vault.refresh(targetIDs[0])
+        #expect(await vault.activeWriteCount == 0)
     }
 }

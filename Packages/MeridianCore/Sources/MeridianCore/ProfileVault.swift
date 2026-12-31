@@ -63,6 +63,16 @@ public struct ProfileSessionState: Sendable, Equatable {
     public let mode: RouteMode?
 }
 
+public struct ProfileRefreshResult: Sendable {
+    public let updatedIDs: Set<UUID>
+    public let firstError: (any Error)?
+
+    public init(updatedIDs: Set<UUID>, firstError: (any Error)?) {
+        self.updatedIDs = updatedIDs
+        self.firstError = firstError
+    }
+}
+
 public actor ProfileVault {
     private struct Metadata: Codable {
         static let currentFormatVersion = 2
@@ -165,6 +175,7 @@ public actor ProfileVault {
     private let executable: URL
     private let source: any SubscriptionSource
     private var writing: Set<UUID> = []
+    var activeWriteCount: Int { writing.count }
 
     public init(root: URL, executable: URL) {
         self.init(root:root, executable:executable, source:SecureSubscriptionSource())
@@ -370,6 +381,75 @@ public actor ProfileVault {
         item.record.updated = .now
         let validated = try await validate(item)
         try save(validated, writeYAML: updatedYAML, writeOverrides: false)
+    }
+
+    public func refreshAll(_ ids: [UUID], maxConcurrency: Int = 4) async -> ProfileRefreshResult {
+        var uniqueIDs: [UUID] = []
+        var seen = Set<UUID>()
+        uniqueIDs.reserveCapacity(ids.count)
+        for id in ids where seen.insert(id).inserted {
+            uniqueIDs.append(id)
+        }
+        guard !uniqueIDs.isEmpty else {
+            return ProfileRefreshResult(updatedIDs: [], firstError: nil)
+        }
+
+        let limit = max(1, maxConcurrency)
+        var updatedIDs = Set<UUID>()
+        var firstFailure: (index: Int, error: any Error)?
+
+        await withTaskGroup(of: (Int, UUID, (any Error)?).self) { group in
+            var nextIndex = 0
+            let initialCount = min(limit, uniqueIDs.count)
+            while nextIndex < initialCount {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                let currentIndex = nextIndex
+                let id = uniqueIDs[currentIndex]
+                group.addTask {
+                    do {
+                        try Task.checkCancellation()
+                        try await self.refresh(id)
+                        return (currentIndex, id, nil)
+                    } catch {
+                        return (currentIndex, id, error)
+                    }
+                }
+                nextIndex += 1
+            }
+
+            while let (index, id, error) = await group.next() {
+                if let error {
+                    if firstFailure.map({ index < $0.index }) ?? true {
+                        firstFailure = (index, error)
+                    }
+                } else {
+                    updatedIDs.insert(id)
+                }
+                if Task.isCancelled {
+                    group.cancelAll()
+                    continue
+                }
+                if nextIndex < uniqueIDs.count {
+                    let currentIndex = nextIndex
+                    let nextID = uniqueIDs[currentIndex]
+                    group.addTask {
+                        do {
+                            try Task.checkCancellation()
+                            try await self.refresh(nextID)
+                            return (currentIndex, nextID, nil)
+                        } catch {
+                            return (currentIndex, nextID, error)
+                        }
+                    }
+                    nextIndex += 1
+                }
+            }
+        }
+
+        return ProfileRefreshResult(updatedIDs: updatedIDs, firstError: firstFailure?.error)
     }
 
     public func setOverrides(_ text: String, for id: UUID) async throws {

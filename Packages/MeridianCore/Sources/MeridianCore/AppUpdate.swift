@@ -204,6 +204,7 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
     public let sha256: String
     public let size: Int
     public let signature: String
+    public let signatureV2: String?
     public let notes: String
 
     public init(
@@ -215,6 +216,7 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
         sha256: String,
         size: Int,
         signature: String,
+        signatureV2: String? = nil,
         notes: String = ""
     ) {
         self.version = version
@@ -225,7 +227,15 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
         self.sha256 = sha256.lowercased()
         self.size = size
         self.signature = signature
+        self.signatureV2 = signatureV2
         self.notes = notes
+    }
+
+    public static func normalizeNotes(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public var canonicalPayload: Data {
@@ -237,6 +247,22 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
             downloadURL.trimmingCharacters(in: .whitespacesAndNewlines),
             sha256.lowercased().trimmingCharacters(in: .whitespacesAndNewlines),
             String(size)
+        ].joined(separator: "\n")
+        return Data(text.utf8)
+    }
+
+    public var canonicalPayloadV2: Data {
+        let notesDigest = AppUpdateSecurity.sha256Hex(Data(Self.normalizeNotes(notes).utf8))
+        let text = [
+            "wqclash-update-v2",
+            version.trimmingCharacters(in: .whitespacesAndNewlines),
+            String(build),
+            publishedAt.trimmingCharacters(in: .whitespacesAndNewlines),
+            minimumSystemVersion.trimmingCharacters(in: .whitespacesAndNewlines),
+            downloadURL.trimmingCharacters(in: .whitespacesAndNewlines),
+            sha256.lowercased().trimmingCharacters(in: .whitespacesAndNewlines),
+            String(size),
+            notesDigest
         ].joined(separator: "\n")
         return Data(text.utf8)
     }
@@ -266,9 +292,11 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
             sha256: sha256,
             size: size,
             signature: "",
+            signatureV2: nil,
             notes: notes
         )
         let sig = try privateKey.signature(for: unsigned.canonicalPayload).base64EncodedString()
+        let sigV2 = try privateKey.signature(for: unsigned.canonicalPayloadV2).base64EncodedString()
         return Self(
             version: version,
             build: build,
@@ -278,6 +306,7 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
             sha256: sha256,
             size: size,
             signature: sig,
+            signatureV2: sigV2,
             notes: notes
         )
     }
@@ -297,7 +326,8 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
         }
     }
 
-    public func verify(publicKeyBase64: String, allowLoopbackURL: Bool = false) throws {
+    @discardableResult
+    public func verify(publicKeyBase64: String, allowLoopbackURL: Bool = false) throws -> AppUpdateManifest {
         try validateStructure(allowLoopbackURL: allowLoopbackURL)
         let cleanKey = publicKeyBase64.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSig = signature.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -307,6 +337,26 @@ public struct AppUpdateManifest: Codable, Equatable, Sendable {
               publicKey.isValidSignature(sigData, for: canonicalPayload) else {
             throw AppUpdateError.signatureMismatch
         }
+        if let signatureV2 {
+            let cleanSigV2 = signatureV2.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let sigV2Data = Data(base64Encoded: cleanSigV2),
+                  publicKey.isValidSignature(sigV2Data, for: canonicalPayloadV2) else {
+                throw AppUpdateError.signatureMismatch
+            }
+            return self
+        }
+        return AppUpdateManifest(
+            version: version,
+            build: build,
+            publishedAt: publishedAt,
+            minimumSystemVersion: minimumSystemVersion,
+            downloadURL: downloadURL,
+            sha256: sha256,
+            size: size,
+            signature: signature,
+            signatureV2: nil,
+            notes: ""
+        )
     }
 }
 
@@ -977,8 +1027,8 @@ public actor AppUpdateCoordinator {
             let appURL = folder.appendingPathComponent("WQClash.app")
             guard let data = try? Data(contentsOf: manifestFile),
                   data.count <= AppUpdateSecurity.maxManifestBytes,
-                  let manifest = try? JSONDecoder().decode(AppUpdateManifest.self, from: data),
-                  (try? manifest.verify(publicKeyBase64: publicKeyBase64, allowLoopbackURL: allowLoopbackURL)) != nil,
+                  let decodedManifest = try? JSONDecoder().decode(AppUpdateManifest.self, from: data),
+                  let manifest = try? decodedManifest.verify(publicKeyBase64: publicKeyBase64, allowLoopbackURL: allowLoopbackURL),
                   AppVersion.isNewer(
                       remoteVersion: manifest.version,
                       remoteBuild: manifest.build,
@@ -1045,10 +1095,10 @@ public actor AppUpdateCoordinator {
         guard let manifestBytes = try await transport.fetchManifest(from: feedURL, proxyPort: proxyPort) else {
             return .upToDate
         }
-        guard let manifest = try? JSONDecoder().decode(AppUpdateManifest.self, from: manifestBytes) else {
+        guard let decodedManifest = try? JSONDecoder().decode(AppUpdateManifest.self, from: manifestBytes) else {
             throw AppUpdateError.invalidManifest
         }
-        try manifest.verify(publicKeyBase64: publicKeyBase64, allowLoopbackURL: allowLoopbackURL)
+        let manifest = try decodedManifest.verify(publicKeyBase64: publicKeyBase64, allowLoopbackURL: allowLoopbackURL)
 
         guard AppVersion.isNewer(
             remoteVersion: manifest.version,

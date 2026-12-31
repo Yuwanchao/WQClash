@@ -24,16 +24,15 @@ jobs:
           sudo xcode-select -s "$LATEST_XCODE"
           xcodebuild -version
 
-      - name: Cache pinned Mihomo arm64 runtime & Swift build cache
+      - name: Cache pinned Mihomo arm64 archive & Swift build cache
         uses: actions/cache@v4
         with:
           path: |
-            Vendor
-            Meridian/Resources/Mihomo
+            work/deps-cache
             work/swift-cache
-          key: wqclash-arm64-deps-v1.19.31-${{ hashFiles('Scripts/prepare-core.sh', 'Packages/MeridianCore/Package.swift') }}
+          key: wqclash-arm64-deps-archive-v1.19.31-${{ hashFiles('Scripts/prepare-core.sh', 'Packages/MeridianCore/Package.swift') }}
           restore-keys: |
-            wqclash-arm64-deps-v1.19.31-
+            wqclash-arm64-deps-archive-v1.19.31-
 
       - name: Run MeridianCore arm64 unit tests
         run: ./Scripts/test.sh arm64

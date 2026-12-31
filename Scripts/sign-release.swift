@@ -11,7 +11,15 @@ struct Manifest: Codable {
     let sha256: String
     let size: Int
     let signature: String
+    let signatureV2: String
     let notes: String
+}
+
+func normalizeNotes(_ raw: String) -> String {
+    raw
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 func fail(_ message: String) -> Never {
@@ -113,7 +121,20 @@ if let embeddedPubB64, !embeddedPubB64.isEmpty {
 
 let tag = tagOverride ?? "v\(version)"
 let zipName = zipURL.lastPathComponent
-let downloadURL = "https://github.com/\(repo)/releases/download/\(tag)/\(zipName)"
+let downloadURL = "https://github.com/\(repo)/releases/download/\(tag)/\(zipName)".trimmingCharacters(in: .whitespacesAndNewlines)
+
+let iso = ISO8601DateFormatter()
+iso.formatOptions = [.withInternetDateTime]
+let publishedAt = iso.string(from: Date())
+
+let normalizedInputNotes = normalizeNotes(notesText)
+let finalizedNotes = normalizedInputNotes.isEmpty
+    ? "WQClash \(version) (Build \(build)) — Apple Silicon 原生更新"
+    : normalizedInputNotes
+let notesDigest = SHA256.hash(data: Data(normalizeNotes(finalizedNotes).utf8))
+    .map { String(format: "%02x", $0) }
+    .joined()
+
 let canonical = [
     "wqclash-update-v1",
     version,
@@ -124,20 +145,32 @@ let canonical = [
     String(size)
 ].joined(separator: "\n")
 
+let canonicalV2 = [
+    "wqclash-update-v2",
+    version,
+    String(build),
+    publishedAt,
+    minSystem,
+    downloadURL,
+    sha256,
+    String(size),
+    notesDigest
+].joined(separator: "\n")
+
 let sigB64 = try privateKey.signature(for: Data(canonical.utf8)).base64EncodedString()
-let iso = ISO8601DateFormatter()
-iso.formatOptions = [.withInternetDateTime]
+let sigV2B64 = try privateKey.signature(for: Data(canonicalV2.utf8)).base64EncodedString()
 
 let manifest = Manifest(
     version: version,
     build: build,
-    publishedAt: iso.string(from: Date()),
+    publishedAt: publishedAt,
     minimumSystemVersion: minSystem,
     downloadURL: downloadURL,
     sha256: sha256,
     size: size,
     signature: sigB64,
-    notes: notesText.isEmpty ? "WQClash \(version) (Build \(build)) — Apple Silicon 原生更新" : notesText
+    signatureV2: sigV2B64,
+    notes: finalizedNotes
 )
 
 let encoder = JSONEncoder()
