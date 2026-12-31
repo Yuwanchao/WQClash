@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import MeridianCore
 
@@ -179,5 +180,200 @@ struct ResponseTests {
         #expect(!item.sanitized.contains("SECRET"))
         #expect(!item.sanitized.contains("192.0.2.1"))
         #expect(!item.sanitized.contains("example.invalid"))
+    }
+
+    @Test func locateReturnsEarlyWhenIPPureResolvesCityAndCancelsSlowIPSB() async throws {
+        let tokyo = Data(#"{"ip":"192.0.2.10","countryCode":"JP","city":"Tokyo"}"#.utf8)
+        let delhi = Data(#"{"ip":"192.0.2.10","country_code":"IN","city":"Delhi","latitude":28.61,"longitude":77.21}"#.utf8)
+        let ipsbCancelled = OSAllocatedUnfairLock(initialState: false)
+        let coffeeCalled = OSAllocatedUnfairLock(initialState: false)
+
+        let singleStart = ContinuousClock.now
+        let single = try await ExitProbe.locate(
+            timeout: 5,
+            current: false,
+            pure: { _ in
+                try await Task.sleep(for: .milliseconds(20))
+                return tokyo
+            },
+            ipsb: { _ in
+                do {
+                    try await Task.sleep(for: .milliseconds(1500))
+                } catch {
+                    ipsbCancelled.withLock { $0 = true }
+                    throw error
+                }
+                return delhi
+            },
+            coffee: { _ in
+                coffeeCalled.withLock { $0 = true }
+                throw MeridianError.noMeasurement
+            }
+        )
+        let singleElapsed = ContinuousClock.now - singleStart
+
+        #expect(single.exitPlace?.label == "东京")
+        #expect(single.mapProvider == .pure)
+        #expect(single.exitCountryCode == "JP")
+        #expect(singleElapsed < .milliseconds(500))
+        #expect(ipsbCancelled.withLock { $0 })
+        #expect(!coffeeCalled.withLock { $0 })
+
+        // Simulate 12 nodes across 6 concurrent exit lanes; without early return
+        // two waves would stall for ~3000 ms on the 1500 ms IP.SB straggler.
+        let batchStart = ContinuousClock.now
+        let batchResults = try await withThrowingTaskGroup(of: Quality.self) { group in
+            let totalNodes = 12
+            let lanes = 6
+            var nextIndex = 0
+
+            func addNode(_ index: Int) {
+                let ip = "192.0.2.\(20 + index)"
+                let purePayload = Data("{\"ip\":\"\(ip)\",\"countryCode\":\"JP\",\"city\":\"Tokyo\"}".utf8)
+                let ipsbPayload = Data("{\"ip\":\"\(ip)\",\"country_code\":\"IN\",\"city\":\"Delhi\",\"latitude\":28.61,\"longitude\":77.21}".utf8)
+                group.addTask {
+                    try await ExitProbe.locate(
+                        timeout: 5,
+                        current: false,
+                        pure: { _ in
+                            try await Task.sleep(for: .milliseconds(20))
+                            return purePayload
+                        },
+                        ipsb: { _ in
+                            try await Task.sleep(for: .milliseconds(1500))
+                            return ipsbPayload
+                        },
+                        coffee: { _ in
+                            throw MeridianError.noMeasurement
+                        }
+                    )
+                }
+            }
+
+            while nextIndex < min(lanes, totalNodes) {
+                addNode(nextIndex)
+                nextIndex += 1
+            }
+
+            var collected: [Quality] = []
+            collected.reserveCapacity(totalNodes)
+            for try await quality in group {
+                collected.append(quality)
+                if nextIndex < totalNodes {
+                    addNode(nextIndex)
+                    nextIndex += 1
+                }
+            }
+            return collected
+        }
+        let batchElapsed = ContinuousClock.now - batchStart
+
+        #expect(batchResults.count == 12)
+        #expect(batchResults.allSatisfy { $0.exitPlace?.label == "东京" && $0.mapProvider == .pure })
+        #expect(batchElapsed < .milliseconds(1000))
+    }
+
+    @Test func locatePreservesDisputeWhenIPSBFinishesFirstOrCurrentNodeIsMeasured() async throws {
+        let tokyo = Data(#"{"ip":"192.0.2.40","countryCode":"JP","city":"Tokyo"}"#.utf8)
+        let delhi = Data(#"{"ip":"192.0.2.40","country_code":"IN","city":"Delhi","latitude":28.61,"longitude":77.21}"#.utf8)
+
+        let fastIPSB = try await ExitProbe.locate(
+            timeout: 5,
+            current: false,
+            pure: { _ in
+                try await Task.sleep(for: .milliseconds(40))
+                return tokyo
+            },
+            ipsb: { _ in
+                try await Task.sleep(for: .milliseconds(10))
+                return delhi
+            },
+            coffee: { _ in
+                throw MeridianError.noMeasurement
+            }
+        )
+        #expect(fastIPSB.mapProvider == .pure)
+        #expect(fastIPSB.exitPlace?.label == "东京")
+        #expect(fastIPSB.locationDisputed)
+        #expect(fastIPSB.exitReports.map(\.provider) == [.pure, .ipsb])
+
+        let currentNode = try await ExitProbe.locate(
+            timeout: 5,
+            current: true,
+            pure: { _ in
+                try await Task.sleep(for: .milliseconds(15))
+                return tokyo
+            },
+            ipsb: { _ in
+                try await Task.sleep(for: .milliseconds(80))
+                return delhi
+            },
+            coffee: { _ in
+                throw MeridianError.noMeasurement
+            }
+        )
+        #expect(currentNode.mapProvider == .pure)
+        #expect(currentNode.exitPlace?.label == "东京")
+        #expect(currentNode.locationDisputed)
+        #expect(currentNode.exitReports.map(\.provider) == [.pure, .ipsb])
+    }
+
+    @Test func locateFallsBackToIPSBAndCoffeeWhenIPPureOmitsCityOrFails() async throws {
+        let countryOnlyPure = Data(#"{"ip":"192.0.2.50","countryCode":"US"}"#.utf8)
+        let sanJoseIPSB = Data(#"{"ip":"192.0.2.50","country_code":"US","city":"San Jose"}"#.utf8)
+        let newYorkCoffee = Data(#"{"ip":"192.0.2.50","countryCode":"US","city":"New York","latitude":40.712,"longitude":-74.006}"#.utf8)
+
+        let coffeeCallsForIPSB = OSAllocatedUnfairLock(initialState: 0)
+        let fromIPSB = try await ExitProbe.locate(
+            timeout: 5,
+            current: false,
+            pure: { _ in countryOnlyPure },
+            ipsb: { _ in
+                try await Task.sleep(for: .milliseconds(30))
+                return sanJoseIPSB
+            },
+            coffee: { _ in
+                coffeeCallsForIPSB.withLock { $0 += 1 }
+                return newYorkCoffee
+            }
+        )
+        #expect(fromIPSB.mapProvider == .ipsb)
+        #expect(fromIPSB.exitPlace?.label == "圣何塞")
+        #expect(coffeeCallsForIPSB.withLock { $0 } == 0)
+
+        let fromCoffeeAfterPartialPure = try await ExitProbe.locate(
+            timeout: 5,
+            current: false,
+            pure: { _ in countryOnlyPure },
+            ipsb: { _ in throw MeridianError.noMeasurement },
+            coffee: { _ in newYorkCoffee }
+        )
+        #expect(fromCoffeeAfterPartialPure.mapProvider == .coffee)
+        #expect(fromCoffeeAfterPartialPure.exitPlace?.label == "纽约")
+
+        let coffeeCallsForDeadScan = OSAllocatedUnfairLock(initialState: 0)
+        await #expect(throws: MeridianError.noMeasurement) {
+            _ = try await ExitProbe.locate(
+                timeout: 5,
+                current: false,
+                pure: { _ in throw MeridianError.noMeasurement },
+                ipsb: { _ in throw MeridianError.noMeasurement },
+                coffee: { _ in
+                    coffeeCallsForDeadScan.withLock { $0 += 1 }
+                    return newYorkCoffee
+                }
+            )
+        }
+        #expect(coffeeCallsForDeadScan.withLock { $0 } == 0)
+
+        let fromCoffeeForCurrent = try await ExitProbe.locate(
+            timeout: 5,
+            current: true,
+            pure: { _ in throw MeridianError.noMeasurement },
+            ipsb: { _ in throw MeridianError.noMeasurement },
+            coffee: { _ in newYorkCoffee }
+        )
+        #expect(fromCoffeeForCurrent.mapProvider == .coffee)
+        #expect(fromCoffeeForCurrent.exitPlace?.label == "纽约")
     }
 }

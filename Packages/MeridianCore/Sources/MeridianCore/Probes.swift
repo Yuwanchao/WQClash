@@ -402,12 +402,43 @@ public final class ExitProbe: Sendable {
     }
 
     /// The two services can report different cities for the very same IP.
-    /// Query concurrently but never let network timing choose the map provider.
-    func locate(timeout: TimeInterval = 5, current: Bool = false) async throws -> Quality {
-        async let primary = try? self.pure(timeout:timeout)
-        async let alternate = try? self.ipsb(timeout:min(timeout, 4))
-        let (pureData,ipsbData) = await (primary,alternate)
+    /// Query concurrently without letting network timing override IPPure's map
+    /// preference, and return early during batch scans once IPPure resolves a
+    /// city so a slow IP.SB response cannot stall the scan wave.
+    static func locate(
+        timeout: TimeInterval = 5,
+        current: Bool = false,
+        pure: @escaping @Sendable (TimeInterval) async throws -> Data,
+        ipsb: @escaping @Sendable (TimeInterval) async throws -> Data,
+        coffee: @escaping @Sendable (TimeInterval) async throws -> Data
+    ) async throws -> Quality {
+        let (early, pureData, ipsbData) = await withTaskGroup(of: (Int, Data?).self) { group -> (Quality?, Data?, Data?) in
+            group.addTask { (0, try? await pure(timeout)) }
+            group.addTask { (1, try? await ipsb(min(timeout, 4))) }
+
+            var pureData: Data?
+            var ipsbData: Data?
+
+            for await (index, payload) in group {
+                if index == 0 {
+                    pureData = payload
+                    if !current,
+                       let merged = try? Self.combine(pure: pureData, coffee: nil, ipsb: ipsbData),
+                       merged.exitPlace != nil,
+                       merged.exitReports.contains(where: { $0.provider == .pure && $0.hasCity }) {
+                        group.cancelAll()
+                        return (merged, pureData, ipsbData)
+                    }
+                } else {
+                    ipsbData = payload
+                }
+            }
+            return (nil, pureData, ipsbData)
+        }
         try Task.checkCancellation()
+        if let early {
+            return early
+        }
         if let merged = try? Self.combine(pure: pureData, coffee: nil, ipsb: ipsbData),
            merged.exitPlace != nil {
             return merged
@@ -417,9 +448,19 @@ public final class ExitProbe: Sendable {
         guard current || pureData != nil || ipsbData != nil else {
             throw MeridianError.noMeasurement
         }
-        let other = try? await coffee(timeout:min(timeout, 4))
+        let other = try? await coffee(min(timeout, 4))
         try Task.checkCancellation()
         return try Self.combine(pure: pureData, coffee: other, ipsb: ipsbData)
+    }
+
+    func locate(timeout: TimeInterval = 5, current: Bool = false) async throws -> Quality {
+        try await Self.locate(
+            timeout: timeout,
+            current: current,
+            pure: { try await self.pure(timeout: $0) },
+            ipsb: { try await self.ipsb(timeout: $0) },
+            coffee: { try await self.coffee(timeout: $0) }
+        )
     }
 
     public func quality(

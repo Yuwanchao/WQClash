@@ -57,17 +57,9 @@ extension AppStore {
         }
         profileBusy = true
         Task {
-            var updatedIDs = Set<UUID>()
-            var firstError: Error?
-            for item in targets {
-                if Task.isCancelled { break }
-                do {
-                    try await vault.refresh(item.id)
-                    updatedIDs.insert(item.id)
-                } catch {
-                    if firstError == nil { firstError = error }
-                }
-            }
+            let result = await vault.refreshAll(targets.map(\.id))
+            let updatedIDs = result.updatedIDs
+            let firstError = result.firstError
             await refreshProfiles()
             profileBusy = false
             if let active = activeProfileID, updatedIDs.contains(active), !demo, proxyEnabled {
@@ -178,6 +170,7 @@ extension AppStore {
         demoTimer?.cancel()
         nodeSearch.reset()
         disconnectStreams()
+        await exitCache.flush()
         session = nil
         hoveredID = nil
         ripple = nil
@@ -217,6 +210,7 @@ extension AppStore {
             demoTimer?.cancel()
             nodeSearch.reset()
             disconnectStreams()
+            await exitCache.flush()
             session = nil
             hoveredID = nil
             ripple = nil

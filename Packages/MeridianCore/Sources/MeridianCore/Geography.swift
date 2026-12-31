@@ -242,6 +242,145 @@ public struct MercatorViewport: Sendable {
     }
 }
 
+public extension MercatorViewport {
+    /// Projects each land ring once and builds the land fill, optional
+    /// continental shelf, and coastline paths from the shared projected points.
+    func landPaths(
+        for rings: [[GeoCoord]],
+        size: CGSize? = nil,
+        includeShelf: Bool
+    ) throws -> (fill: CGPath, shelf: CGPath?, coastline: CGPath) {
+        try landPaths(for: rings, size: size ?? self.size, includeShelf: includeShelf) { coord in
+            project(latitude: coord.lat, unwrappedLongitude: coord.lon)
+        }
+    }
+
+    /// Projects open polylines (such as administrative boundaries) without
+    /// size culling or seam splitting.
+    func polylinePath(
+        for lines: [[GeoCoord]],
+        size: CGSize? = nil
+    ) throws -> CGPath {
+        try polylinePath(for: lines, size: size ?? self.size) { coord in
+            project(latitude: coord.lat, unwrappedLongitude: coord.lon)
+        }
+    }
+}
+
+extension MercatorViewport {
+    func landPaths(
+        for rings: [[GeoCoord]],
+        size: CGSize,
+        includeShelf: Bool,
+        project: (GeoCoord) -> CGPoint
+    ) throws -> (fill: CGPath, shelf: CGPath?, coastline: CGPath) {
+        let fill = CGMutablePath()
+        let shelf: CGMutablePath? = includeShelf ? CGMutablePath() : nil
+        let coastline = CGMutablePath()
+        let bounds = CGRect(origin: .zero, size: size).insetBy(dx: -9, dy: -9)
+        let circumference = .pi * 2 * scale
+        for (i, ring) in rings.enumerated() where ring.count > 1 {
+            if i.isMultiple(of: 32) { try Task.checkCancellation() }
+            let points = ring.map(project)
+            var rect = CGRect.null
+            for p in points {
+                rect = rect.union(CGRect(x: p.x, y: p.y, width: 0.001, height: 0.001))
+            }
+            guard rect.minY < bounds.maxY && rect.maxY > bounds.minY else { continue }
+            let extent = max(rect.width, rect.height)
+            // Let small reefs keep their own fine outline without magnifying them
+            // into disconnected 13 pt circles when drawing the continental shelf.
+            if extent < 0.48 { continue }
+            let start = Int(ceil((bounds.minX - rect.maxX) / circumference))
+            let end = Int(floor((bounds.maxX - rect.minX) / circumference))
+            if end < start { continue }
+            let fillSubpath = Self.subpath(for: ring, points: points, closed: true, seamFree: false, threshold: 0.55)
+            let coastlineSubpath = Self.subpath(for: ring, points: points, closed: false, seamFree: true, threshold: 0.55)
+            let shelfSubpath = (includeShelf && extent >= 2.7)
+                ? Self.subpath(for: ring, points: points, closed: false, seamFree: true, threshold: 1.7)
+                : nil
+            // The data includes both east and west halves of the antimeridian.
+            for copy in start...end {
+                let transform = CGAffineTransform(translationX: Double(copy) * circumference, y: 0)
+                fill.addPath(fillSubpath, transform: transform)
+                coastline.addPath(coastlineSubpath, transform: transform)
+                if let shelfSubpath {
+                    shelf?.addPath(shelfSubpath, transform: transform)
+                }
+            }
+        }
+        return (fill: fill, shelf: shelf, coastline: coastline)
+    }
+
+    func polylinePath(
+        for lines: [[GeoCoord]],
+        size: CGSize,
+        project: (GeoCoord) -> CGPoint
+    ) throws -> CGPath {
+        let result = CGMutablePath()
+        let bounds = CGRect(origin: .zero, size: size).insetBy(dx: -9, dy: -9)
+        let circumference = .pi * 2 * scale
+        for (i, line) in lines.enumerated() where line.count > 1 {
+            if i.isMultiple(of: 32) { try Task.checkCancellation() }
+            let points = line.map(project)
+            var rect = CGRect.null
+            for p in points {
+                rect = rect.union(CGRect(x: p.x, y: p.y, width: 0.001, height: 0.001))
+            }
+            guard rect.minY < bounds.maxY && rect.maxY > bounds.minY else { continue }
+            let start = Int(ceil((bounds.minX - rect.maxX) / circumference))
+            let end = Int(floor((bounds.maxX - rect.minX) / circumference))
+            if end < start { continue }
+            let lineSubpath = Self.subpath(for: line, points: points, closed: false, seamFree: false, threshold: 0.55)
+            for copy in start...end {
+                let transform = CGAffineTransform(translationX: Double(copy) * circumference, y: 0)
+                result.addPath(lineSubpath, transform: transform)
+            }
+        }
+        return result
+    }
+
+    private static func isMapSeam(_ a: GeoCoord, _ b: GeoCoord) -> Bool {
+        (abs(a.lon) > 179.96 && abs(b.lon) > 179.96 && a.lon * b.lon > 0) ||
+        (abs(a.lat) > 89.8 && abs(b.lat) > 89.8)
+    }
+
+    private static func subpath(
+        for line: [GeoCoord],
+        points: [CGPoint],
+        closed: Bool,
+        seamFree: Bool,
+        threshold: CGFloat
+    ) -> CGPath {
+        let path = CGMutablePath()
+        var previous = points[0]
+        var prevVertex = line[0]
+        path.move(to: previous)
+        for index in 1..<points.count {
+            let p = points[index]
+            let v = line[index]
+            if seamFree && isMapSeam(prevVertex, v) {
+                path.move(to: p)
+                previous = p
+                prevVertex = v
+                continue
+            }
+            if index + 1 < points.count && abs(p.x - previous.x) + abs(p.y - previous.y) < threshold {
+                continue
+            }
+            path.addLine(to: p)
+            previous = p
+            prevVertex = v
+        }
+        if closed {
+            path.closeSubpath()
+        } else if seamFree, let firstV = line.first, let firstP = points.first, !isMapSeam(prevVertex, firstV) {
+            path.addLine(to: firstP)
+        }
+        return path
+    }
+}
+
 public struct GreatCircle: Sendable {
     public let points: [GeoCoord]
     public let km: Int
