@@ -142,8 +142,8 @@ enum TelemetryLayout {
     static let compactLatencyPillWidth: CGFloat = 70
     static let boardingPassLatencyWidth: CGFloat = 70
     static let flowSpeedColumnWidth: CGFloat = 80
-    static let connectionCounterWidth: CGFloat = 132
-    static let connectionActionWidth: CGFloat = 120
+    static let connectionCounterWidth: CGFloat = 158
+    static let connectionActionWidth: CGFloat = 136
 }
 
 enum Theme: String, CaseIterable, Identifiable {

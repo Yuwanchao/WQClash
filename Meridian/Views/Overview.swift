@@ -363,7 +363,7 @@ private struct BoardingPassInspector: View {
                     .buttonStyle(SoftPress())
                     .focusEffectDisabled()
                     .accessibilityIdentifier("region.trigger")
-                    .popover(isPresented: $showRegionFilter, arrowEdge: .bottom) {
+                    .meridianPopover(isPresented: $showRegionFilter, arrowEdge: .bottom, scheme: store.theme.scheme) {
                         RegionPickerMenu(counts: store.areaCounts, selected: .region(store.region)) { scope in
                             if case .region(let area) = scope { store.region = area }
                             showRegionFilter = false
@@ -779,13 +779,13 @@ private struct BoardingPassCard: View {
                 lineWidth: 0.95
             )
         )
-        .popover(
+        .meridianPopover(
             isPresented: $showPurityPopover,
             attachmentAnchor: .point(.init(x: 1.0, y: 0.84)),
-            arrowEdge: .trailing
+            arrowEdge: .trailing,
+            scheme: store.theme.scheme
         ) {
             PurityDetailPopover(store: store)
-                .preferredColorScheme(store.theme.scheme)
         }
     }
 }

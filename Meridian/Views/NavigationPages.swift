@@ -156,7 +156,7 @@ struct NodesPage: View {
                                 .background {
                                     if isSelected {
                                         Capsule()
-                                            .fill(dark ? Color.white.opacity(0.15) : Color.white)
+                                            .fill(MeridianSurfaceFill.activePill(dark: dark))
                                             .shadow(color: .black.opacity(dark ? 0.24 : 0.07), radius: 2.5, y: 1)
                                     }
                                 }

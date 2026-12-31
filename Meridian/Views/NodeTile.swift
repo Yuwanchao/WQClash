@@ -131,15 +131,7 @@ struct NodeTile: View {
         }
         .background {
             if selected {
-                shape.fill(
-                    LinearGradient(
-                        colors: dark
-                            ? [Color.white.opacity(0.10), P.sky.opacity(0.12)]
-                            : [Color.white.opacity(0.96), Color(rgb: 0xECF5FD, opacity: 0.92)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
+                shape.fill(MeridianSurfaceFill.selectedCard(dark: dark))
             } else if hovering && mayChoose {
                 shape.fill((dark ? Color.white : Color(rgb: 0x0F172A)).opacity(dark ? 0.05 : 0.03))
             } else if node.isInformational {

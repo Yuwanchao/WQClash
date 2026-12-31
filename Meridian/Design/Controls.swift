@@ -35,7 +35,7 @@ struct SlidingPill<Item: Hashable>: View {
                 Group {
                     if mode == .quiet {
                         Capsule()
-                            .fill(dark ? Color.white.opacity(0.15) : Color.white.opacity(0.96))
+                            .fill(MeridianSurfaceFill.activePill(dark: dark))
                             .overlay(Capsule().strokeBorder(P.hairline, lineWidth: 0.6))
                             .shadow(color: .black.opacity(dark ? 0.22 : 0.06), radius: 2.5, y: 1)
                     } else {

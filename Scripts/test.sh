@@ -11,8 +11,8 @@ for cpu in "${cpus[@]}"; do
     case "$cpu" in arm64) ;; *) echo "Apple Silicon (arm64) only." >&2; exit 2 ;; esac
     args=(--package-path Packages/MeridianCore --scratch-path "$PWD/work/swift-$cpu"
           --cache-path "$PWD/work/swift-cache" --triple "$cpu-apple-macosx14.0")
-    /usr/bin/arch -"$cpu" xcrun swift test "${args[@]}" --enable-swift-testing --no-parallel 2>&1 | tee "work/tests/$cpu.log"
-    product=$(xcrun swift build "${args[@]}" --show-bin-path)
+    MERIDIAN_STRICT_WARNINGS=1 /usr/bin/arch -"$cpu" xcrun swift test "${args[@]}" --enable-swift-testing --no-parallel 2>&1 | tee "work/tests/$cpu.log"
+    MERIDIAN_STRICT_WARNINGS=1 product=$(xcrun swift build "${args[@]}" --show-bin-path)
     verified=0
     for candidate in \
         "$product/MeridianCoreTests.xctest/Contents/MacOS/MeridianCoreTests" \

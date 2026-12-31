@@ -502,12 +502,11 @@ struct JewelTelemetryCapsule: View {
             help: "点击展开 10m/30m/1h 吞吐波形与活跃域名流向"
         )
         .accessibilityIdentifier("overview.telemetryCapsule")
-        .popover(isPresented: $expanded, arrowEdge: .top) {
+        .meridianPopover(isPresented: $expanded, arrowEdge: .top, scheme: store.theme.scheme) {
             TelemetryDetailPopover(store: store) {
                 expanded = false
                 store.navigate(.connections)
             }
-            .preferredColorScheme(store.theme.scheme)
         }
     }
 }
