@@ -112,13 +112,12 @@ jobs:
           fi
           printf 'tag=%s\nversion=%s\n' "${TAG}" "${CLEAN_VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache pinned Mihomo arm64 runtime
+      - name: Cache pinned Mihomo arm64 archive
         uses: actions/cache@v4
         with:
           path: |
-            Vendor
-            Meridian/Resources/Mihomo
-          key: wqclash-arm64-deps-v1.19.31-${{ hashFiles('Scripts/prepare-core.sh') }}
+            work/deps-cache
+          key: wqclash-arm64-deps-archive-v1.19.31-${{ hashFiles('Scripts/prepare-core.sh') }}
 
       - name: Run arm64 unit tests & Release build
         run: |

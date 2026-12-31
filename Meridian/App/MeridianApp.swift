@@ -236,41 +236,14 @@ extension Page {
 }
 
 struct Workspace: View {
-    @Bindable var store: AppStore
+    let store: AppStore
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        let dark = scheme == .dark
         let onOverview = store.page == .overview
-        let media = store.groups.first { $0.name.contains("流媒体") || $0.name.lowercased().contains("stream") }?.selected
 
         ZStack(alignment: .topLeading) {
-            FlightMap(
-                nodes: store.pool,
-                selected: store.active,
-                mediaID: media,
-                origin: store.origin,
-                mode: store.mode,
-                enabled: store.proxyEnabled,
-                lens: store.lens,
-                previewID: store.hoveredID,
-                ripple: store.ripple,
-                isBackground: !onOverview,
-                select: { store.selectNode($0) }
-            )
-            .blur(radius: (!onOverview && !reduceTransparency) ? 10 : 0)
-            .scaleEffect((!onOverview && !reduceTransparency) ? 1.024 : 1.0)
-            .overlay {
-                if !onOverview {
-                    Color(rgb: dark ? 0x070C16 : 0xF3F7FC, opacity: dark ? 0.34 : 0.16)
-                        .allowsHitTesting(false)
-                }
-            }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: onOverview)
-            .ignoresSafeArea()
+            WorkspaceMapLayer(store: store)
 
             TitleDrag()
                 .frame(maxWidth: .infinity)
@@ -281,9 +254,7 @@ struct Workspace: View {
                     .transition(.opacity)
             } else {
                 VStack(spacing: 12) {
-                    if let reason = store.proxyWarning {
-                        ProxyWarningBar(store: store, reason: reason)
-                    }
+                    WorkspaceProxyWarningSlot(store: store, overviewOnly: false)
                     Group {
                         switch store.page {
                         case .overview: EmptyView()
@@ -313,10 +284,7 @@ struct Workspace: View {
 
             HStack(spacing: 10) {
                 Spacer(minLength: 0)
-                if onOverview, let reason = store.proxyWarning {
-                    ProxyWarningBar(store: store, reason: reason)
-                        .frame(maxWidth: 460)
-                }
+                WorkspaceProxyWarningSlot(store: store, overviewOnly: true)
                 UpdateReadyCapsule(store: store)
                 TopRightSpatialCapsule(store: store)
             }
@@ -325,44 +293,118 @@ struct Workspace: View {
             .padding(.top, 12)
         }
         .overlay(alignment: .top) {
-            if let text = store.message {
-                HStack(spacing: 8) {
-                    Circle().fill(P.jade).frame(width: 7.5, height: 7.5)
-                    Text(text).font(.ui(12, .medium)).lineLimit(2)
-                }
-                .padding(.horizontal, 14).padding(.vertical, 8.5)
-                .meridianGlass(.popover, cornerRadius: 18)
-                .padding(.top, 12)
-                .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .top).combined(with: .opacity))
-                .allowsHitTesting(false)
-            }
+            WorkspaceToastOverlay(store: store)
         }
         .background(Atmosphere())
         .background(WindowBridge(store: store))
+        .background(WorkspacePresentationHost(store: store))
         .visualBase()
         .onAppear {
             let id = "meridian"
             store.openMain = { openWindow(id: id) }
         }
-        .sheet(item: $store.sheet) { sheet in
-            Group {
-                switch sheet {
-                case .preferences: PreferencesView(store: store)
-                case .add: ProfileForm(store: store)
-                case .subscriptionLink(let item): SubscriptionLinkView(store: store, profile: item)
-                case .editor(let record): OverrideEditor(store: store, profile: record)
-                case .sample(let index): OverrideEditor(store: store, sampleIndex: index)
-                }
+    }
+}
+
+private struct WorkspaceMapLayer: View {
+    let store: AppStore
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let dark = scheme == .dark
+        let onOverview = store.page == .overview
+        let media = store.groups.first { $0.name.contains("流媒体") || $0.name.lowercased().contains("stream") }?.selected
+
+        FlightMap(
+            nodes: store.pool,
+            selected: store.active,
+            mediaID: media,
+            origin: store.origin,
+            mode: store.mode,
+            enabled: store.proxyEnabled,
+            lens: store.lens,
+            previewID: store.hoveredID,
+            ripple: store.ripple,
+            isBackground: !onOverview,
+            select: { store.selectNode($0) }
+        )
+        .blur(radius: (!onOverview && !reduceTransparency) ? 10 : 0)
+        .scaleEffect((!onOverview && !reduceTransparency) ? 1.024 : 1.0)
+        .overlay {
+            if !onOverview {
+                Color(rgb: dark ? 0x070C16 : 0xF3F7FC, opacity: dark ? 0.34 : 0.16)
+                    .allowsHitTesting(false)
             }
-            .visualBase()
-            .background(Atmosphere().ignoresSafeArea())
-            .preferredColorScheme(store.theme.scheme)
-            .environment(\.meridianThemeScheme, store.theme.scheme)
         }
-        .alert("WQClash", isPresented: Binding(get: { store.issue != nil && store.sheet == nil },
-                                              set: { if !$0 { store.issue = nil } })) {
-            Button("好") { store.issue = nil }
-        } message: { Text(store.issue ?? "") }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: onOverview)
+        .ignoresSafeArea()
+    }
+}
+
+private struct WorkspaceProxyWarningSlot: View {
+    let store: AppStore
+    let overviewOnly: Bool
+
+    var body: some View {
+        if let reason = store.proxyWarning {
+            if overviewOnly {
+                if store.page == .overview {
+                    ProxyWarningBar(store: store, reason: reason)
+                        .frame(maxWidth: 460)
+                }
+            } else {
+                ProxyWarningBar(store: store, reason: reason)
+            }
+        }
+    }
+}
+
+private struct WorkspaceToastOverlay: View {
+    let store: AppStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if let text = store.message {
+            HStack(spacing: 8) {
+                Circle().fill(P.jade).frame(width: 7.5, height: 7.5)
+                Text(text).font(.ui(12, .medium)).lineLimit(2)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8.5)
+            .meridianGlass(.popover, cornerRadius: 18)
+            .padding(.top, 12)
+            .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .top).combined(with: .opacity))
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct WorkspacePresentationHost: View {
+    @Bindable var store: AppStore
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .sheet(item: $store.sheet) { sheet in
+                Group {
+                    switch sheet {
+                    case .preferences: PreferencesView(store: store)
+                    case .add: ProfileForm(store: store)
+                    case .subscriptionLink(let item): SubscriptionLinkView(store: store, profile: item)
+                    case .editor(let record): OverrideEditor(store: store, profile: record)
+                    case .sample(let index): OverrideEditor(store: store, sampleIndex: index)
+                    }
+                }
+                .visualBase()
+                .background(Atmosphere().ignoresSafeArea())
+                .preferredColorScheme(store.theme.scheme)
+                .environment(\.meridianThemeScheme, store.theme.scheme)
+            }
+            .alert("WQClash", isPresented: Binding(get: { store.issue != nil && store.sheet == nil },
+                                                  set: { if !$0 { store.issue = nil } })) {
+                Button("好") { store.issue = nil }
+            } message: { Text(store.issue ?? "") }
     }
 }
 
