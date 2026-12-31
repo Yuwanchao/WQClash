@@ -193,7 +193,7 @@ enum NetworkPreferences {
         let collected = OSAllocatedUnfairLock(initialState: Data())
         let readDone = DispatchSemaphore(value: 0)
         let handle = output.fileHandleForReading
-        DispatchQueue.global(qos: .utility).async {
+        Thread.detachNewThread {
             while true {
                 let chunk = (try? handle.read(upToCount: 16_384)) ?? nil
                 guard let chunk, !chunk.isEmpty else { break }
