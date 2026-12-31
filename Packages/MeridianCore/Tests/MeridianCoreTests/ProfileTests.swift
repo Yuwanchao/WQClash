@@ -273,7 +273,8 @@ struct ProfileTests {
         """
         let profile = ProfileContent(yaml: Self.sample, overrides: overlay)
         let prepared = try ConfigBuilder.prepare(profile)
-        #expect(prepared.count == (try ConfigBuilder.count(profile)))
+        let expectedCount = try ConfigBuilder.count(profile)
+        #expect(prepared.count == expectedCount)
 
         let direct = try ConfigBuilder.build(profile: profile, mixedPort: 7907, controller: 55916, secret: "private")
         let fromPrepared = try ConfigBuilder.build(prepared: prepared, mixedPort: 7907, controller: 55916, secret: "private")

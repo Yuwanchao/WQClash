@@ -15,7 +15,7 @@ public struct ProfileContent: Sendable, Equatable {
 
 public enum ConfigBuilder {
     static let maximumBytes = 12 * 1024 * 1024
-    @TaskLocal static var parseObserver: (@Sendable () -> Void)?
+    @TaskLocal static var parseObserver: (@Sendable () -> Void)? = nil
 
     struct Prepared {
         let node: Node
