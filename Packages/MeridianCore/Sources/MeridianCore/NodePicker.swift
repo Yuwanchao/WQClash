@@ -30,11 +30,15 @@ public struct NodeHistory {
     /// of the policy group, independent of the most recent UI interactions.
     public func alternatives(in nodes: [FlightNode], active: String?, region: Region,
                              retry: String?) -> [FlightNode] {
-        func rank(_ node: FlightNode) -> (Int,Int) {
-            if node.id == retry && node.needsExitRetry && !node.hasVerifiedLocation { return (0,0) }
-            if favorites.contains(node.id) { return (1,0) }
-            if let index = recent.firstIndex(of:node.id) { return (2,index) }
-            return (3,node.latencyRank)
+        let recentRank = Dictionary(
+            recent.enumerated().map { ($1, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        func rank(_ node: FlightNode) -> (Int, Int) {
+            if node.id == retry && node.needsExitRetry && !node.hasVerifiedLocation { return (0, 0) }
+            if favorites.contains(node.id) { return (1, 0) }
+            if let index = recentRank[node.id] { return (2, index) }
+            return (3, node.latencyRank)
         }
         return nodes.filter { $0.id != active && (region == .all || $0.region == region) }
             .sorted { rank($0) < rank($1) }
@@ -217,5 +221,248 @@ public enum SpotlightRanking {
         let tokens = NodeSearchIndex.tokens(query)
         let filteredCommands = (leadingCommands + trailingCommands).filter { matchesCommand($0, tokens) }
         return nodeOptions + filteredCommands
+    }
+}
+
+public struct SplitRoleBadge: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case developer
+        case media
+        case ai
+        case general
+    }
+
+    public let label: String
+    public let kind: Kind
+
+    public init(label: String, kind: Kind) {
+        self.label = label
+        self.kind = kind
+    }
+
+    /// Computes a node-ID-to-badge map once per `groups`, `primaryGroup`, and `mode` change.
+    /// The first matching non-primary, non-`GLOBAL` group in `groups` wins.
+    public static func map(
+        groups: [FlightGroup],
+        primaryGroup: String,
+        mode: RouteMode
+    ) -> [String: SplitRoleBadge] {
+        guard mode == .rule else { return [:] }
+        var result = [String: SplitRoleBadge]()
+        for group in groups {
+            guard group.name != primaryGroup,
+                  group.name != "GLOBAL",
+                  let selected = group.selected,
+                  result[selected] == nil else {
+                continue
+            }
+            let lower = group.name.lowercased()
+            if lower.contains("github") || lower.contains("dev") {
+                result[selected] = SplitRoleBadge(label: "GitHub 分流执飞中", kind: .developer)
+            } else if group.name.contains("流媒体") || lower.contains("youtube") || lower.contains("video") || lower.contains("media") || lower.contains("netflix") {
+                result[selected] = SplitRoleBadge(label: "\(group.name)执飞中", kind: .media)
+            } else if lower.contains("ai") || lower.contains("openai") || lower.contains("claude") {
+                result[selected] = SplitRoleBadge(label: "AI 专线分流执飞中", kind: .ai)
+            } else {
+                result[selected] = SplitRoleBadge(label: "\(group.name) 分流中", kind: .general)
+            }
+        }
+        return result
+    }
+}
+
+/// Caches derived node lookup indices and collections for `@MainActor` UI stores.
+/// Callers must invoke the matching `invalidate*` hook whenever underlying inputs mutate.
+public final class DerivedNodeCache {
+    private var cachedNodeIndex: [String: FlightNode]?
+    private var cachedPool: [FlightNode]?
+    private var cachedAlternatives: [FlightNode]?
+    private var cachedMenuAlternatives: [FlightNode]?
+    private var cachedAreaCounts: [Region: Int]?
+    private var cachedAreas: Set<Region>?
+    private var cachedSplitRoles: [String: SplitRoleBadge]?
+
+    public private(set) var nodeIndexBuildCount = 0
+
+    public init() {}
+
+    public func invalidateNodes() {
+        cachedNodeIndex = nil
+        cachedPool = nil
+        cachedAlternatives = nil
+        cachedMenuAlternatives = nil
+        cachedAreaCounts = nil
+        cachedAreas = nil
+    }
+
+    public func invalidateGroups() {
+        cachedPool = nil
+        cachedAlternatives = nil
+        cachedMenuAlternatives = nil
+        cachedAreaCounts = nil
+        cachedAreas = nil
+        cachedSplitRoles = nil
+    }
+
+    public func invalidatePrimaryGroup() {
+        cachedPool = nil
+        cachedAlternatives = nil
+        cachedMenuAlternatives = nil
+        cachedAreaCounts = nil
+        cachedAreas = nil
+        cachedSplitRoles = nil
+    }
+
+    public func invalidateSource() {
+        cachedPool = nil
+        cachedAlternatives = nil
+        cachedMenuAlternatives = nil
+        cachedAreaCounts = nil
+        cachedAreas = nil
+    }
+
+    public func invalidateAreaCounts() {
+        cachedAreaCounts = nil
+        cachedAreas = nil
+    }
+
+    public func invalidateAlternatives() {
+        cachedAlternatives = nil
+        cachedMenuAlternatives = nil
+    }
+
+    public func invalidateRegionAlternatives() {
+        cachedAlternatives = nil
+    }
+
+    public func invalidateSplitRoles() {
+        cachedSplitRoles = nil
+    }
+
+    public func nodeIndex(for nodes: [FlightNode]) -> [String: FlightNode] {
+        if let cached = cachedNodeIndex {
+            return cached
+        }
+        nodeIndexBuildCount += 1
+        let index = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        cachedNodeIndex = index
+        return index
+    }
+
+    public func members(in group: FlightGroup?, nodes: [FlightNode], demo: Bool) -> [FlightNode] {
+        guard let group else { return demo ? nodes : [] }
+        let index = nodeIndex(for: nodes)
+        return group.members.compactMap { index[$0] }
+    }
+
+    public func pool(
+        nodes: [FlightNode],
+        groups: [FlightGroup],
+        primaryGroup: String,
+        demo: Bool
+    ) -> [FlightNode] {
+        if let cached = cachedPool {
+            return cached
+        }
+        let primary = groups.first { $0.name == primaryGroup }
+        let result = members(in: primary, nodes: nodes, demo: demo)
+        cachedPool = result
+        return result
+    }
+
+    public func alternatives(
+        nodes: [FlightNode],
+        groups: [FlightGroup],
+        primaryGroup: String,
+        demo: Bool,
+        history: NodeHistory,
+        activeID: String?,
+        region: Region,
+        retryID: String?
+    ) -> [FlightNode] {
+        if let cached = cachedAlternatives {
+            return cached
+        }
+        let currentPool = pool(nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo)
+        let result = history.alternatives(in: currentPool, active: activeID, region: region, retry: retryID)
+        cachedAlternatives = result
+        return result
+    }
+
+    public func menuAlternatives(
+        nodes: [FlightNode],
+        groups: [FlightGroup],
+        primaryGroup: String,
+        demo: Bool,
+        history: NodeHistory,
+        activeID: String?,
+        retryID: String?
+    ) -> [FlightNode] {
+        if let cached = cachedMenuAlternatives {
+            return cached
+        }
+        let currentPool = pool(nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo)
+        let result = history.alternatives(in: currentPool, active: activeID, region: .all, retry: retryID)
+        cachedMenuAlternatives = result
+        return result
+    }
+
+    public func areaCounts(
+        nodes: [FlightNode],
+        groups: [FlightGroup],
+        primaryGroup: String,
+        demo: Bool,
+        sampleProfile: Int,
+        demoCounts: [Region: Int]
+    ) -> [Region: Int] {
+        if let cached = cachedAreaCounts {
+            return cached
+        }
+        let result: [Region: Int]
+        if demo {
+            result = sampleProfile == 0 ? demoCounts : [.all: 12, .jp: 12]
+        } else {
+            let list = pool(nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: false)
+            result = list.reduce(into: [Region.all: list.count]) { $0[$1.region, default: 0] += 1 }
+        }
+        cachedAreaCounts = result
+        return result
+    }
+
+    public func areas(
+        nodes: [FlightNode],
+        groups: [FlightGroup],
+        primaryGroup: String,
+        demo: Bool,
+        sampleProfile: Int,
+        demoCounts: [Region: Int]
+    ) -> Set<Region> {
+        if let cached = cachedAreas {
+            return cached
+        }
+        let counts = areaCounts(
+            nodes: nodes,
+            groups: groups,
+            primaryGroup: primaryGroup,
+            demo: demo,
+            sampleProfile: sampleProfile,
+            demoCounts: demoCounts
+        )
+        let result = Set(counts.keys)
+        cachedAreas = result
+        return result
+    }
+
+    public func splitRoles(
+        groups: [FlightGroup],
+        primaryGroup: String,
+        mode: RouteMode
+    ) -> [String: SplitRoleBadge] {
+        if let cached = cachedSplitRoles {
+            return cached
+        }
+        let result = SplitRoleBadge.map(groups: groups, primaryGroup: primaryGroup, mode: mode)
+        cachedSplitRoles = result
+        return result
     }
 }

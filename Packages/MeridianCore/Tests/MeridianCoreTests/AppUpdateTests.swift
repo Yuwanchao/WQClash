@@ -173,6 +173,58 @@ struct AppUpdateTests {
             try tampered.verify(publicKeyBase64: pubB64)
         }
 
+        // 1b. Tampered notes or publishedAt must fail Ed25519 v2 verification
+        #expect(manifest.signatureV2 != nil)
+        let tamperedNotes = AppUpdateManifest(
+            version: manifest.version,
+            build: manifest.build,
+            publishedAt: manifest.publishedAt,
+            minimumSystemVersion: manifest.minimumSystemVersion,
+            downloadURL: manifest.downloadURL,
+            sha256: manifest.sha256,
+            size: manifest.size,
+            signature: manifest.signature,
+            signatureV2: manifest.signatureV2,
+            notes: "- 伪造的紧急安全通告"
+        )
+        #expect(throws: AppUpdateError.signatureMismatch) {
+            try tamperedNotes.verify(publicKeyBase64: pubB64)
+        }
+
+        let tamperedPublishedAt = AppUpdateManifest(
+            version: manifest.version,
+            build: manifest.build,
+            publishedAt: "2027-01-01T00:00:00Z",
+            minimumSystemVersion: manifest.minimumSystemVersion,
+            downloadURL: manifest.downloadURL,
+            sha256: manifest.sha256,
+            size: manifest.size,
+            signature: manifest.signature,
+            signatureV2: manifest.signatureV2,
+            notes: manifest.notes
+        )
+        #expect(throws: AppUpdateError.signatureMismatch) {
+            try tamperedPublishedAt.verify(publicKeyBase64: pubB64)
+        }
+
+        // 1c. Legacy v1-only manifest without signatureV2 verifies v1 fields but strips unauthenticated notes
+        let v1Only = AppUpdateManifest(
+            version: manifest.version,
+            build: manifest.build,
+            publishedAt: manifest.publishedAt,
+            minimumSystemVersion: manifest.minimumSystemVersion,
+            downloadURL: manifest.downloadURL,
+            sha256: manifest.sha256,
+            size: manifest.size,
+            signature: manifest.signature,
+            signatureV2: nil,
+            notes: "- 未验签说明不应展示"
+        )
+        let verifiedV1Only = try v1Only.verify(publicKeyBase64: pubB64)
+        #expect(verifiedV1Only.notes.isEmpty)
+        let verifiedV2 = try manifest.verify(publicKeyBase64: pubB64)
+        #expect(verifiedV2.notes == manifest.notes)
+
         // 2. Corrupted archive bytes must fail SHA-256 verification before unpack
         var corruptedZip = zipData
         corruptedZip[corruptedZip.count / 2] ^= 0xFF
@@ -231,6 +283,103 @@ struct AppUpdateTests {
         )
         #expect(postUpgrade == nil)
         #expect(!FileManager.default.fileExists(atPath: staged.stageDirectory.path))
+    }
+
+    @Test func ed25519V2PayloadProtectsMultilineNotesAndPublishedAtWithV1Fallback() throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let privB64 = key.rawRepresentation.base64EncodedString()
+        let pubB64 = key.publicKey.rawRepresentation.base64EncodedString()
+        let sha = String(repeating: "a", count: 64)
+        let downloadURL = "https://github.com/Yuwanchao/WQClash/releases/download/v1.6.7/WQClash-macOS.zip"
+        let multilineNotes = "- 第一条更新说明\n- 第二条更新说明\n- 修复安全性问题"
+
+        let manifest = try AppUpdateManifest.sign(
+            version: "1.6.7",
+            build: 36,
+            publishedAt: "2026-12-30T19:00:00Z",
+            minimumSystemVersion: "14.0",
+            downloadURL: downloadURL,
+            sha256: sha,
+            size: 4096,
+            notes: multilineNotes,
+            privateKeyBase64: privB64
+        )
+        #expect(manifest.signatureV2 != nil)
+
+        // Valid v2 manifest round-trips through JSON and preserves authenticated notes
+        let encodedV2 = try JSONEncoder().encode(manifest)
+        let decodedV2 = try JSONDecoder().decode(AppUpdateManifest.self, from: encodedV2)
+        let verifiedV2 = try decodedV2.verify(publicKeyBase64: pubB64)
+        #expect(verifiedV2.notes == multilineNotes)
+        #expect(verifiedV2.signatureV2 == manifest.signatureV2)
+
+        // Equivalent CRLF notes normalize to the same canonicalPayloadV2 digest
+        let crlfManifest = AppUpdateManifest(
+            version: manifest.version,
+            build: manifest.build,
+            publishedAt: manifest.publishedAt,
+            minimumSystemVersion: manifest.minimumSystemVersion,
+            downloadURL: manifest.downloadURL,
+            sha256: manifest.sha256,
+            size: manifest.size,
+            signature: manifest.signature,
+            signatureV2: manifest.signatureV2,
+            notes: "  - 第一条更新说明\r\n- 第二条更新说明\r\n- 修复安全性问题\r\n"
+        )
+        #expect(crlfManifest.canonicalPayloadV2 == manifest.canonicalPayloadV2)
+        try crlfManifest.verify(publicKeyBase64: pubB64)
+
+        // Tampering notes, publishedAt, or signatureV2 must throw signatureMismatch
+        let emptySigV2 = AppUpdateManifest(
+            version: manifest.version,
+            build: manifest.build,
+            publishedAt: manifest.publishedAt,
+            minimumSystemVersion: manifest.minimumSystemVersion,
+            downloadURL: manifest.downloadURL,
+            sha256: manifest.sha256,
+            size: manifest.size,
+            signature: manifest.signature,
+            signatureV2: "",
+            notes: manifest.notes
+        )
+        #expect(throws: AppUpdateError.signatureMismatch) {
+            try emptySigV2.verify(publicKeyBase64: pubB64)
+        }
+
+        let badSigV2 = AppUpdateManifest(
+            version: manifest.version,
+            build: manifest.build,
+            publishedAt: manifest.publishedAt,
+            minimumSystemVersion: manifest.minimumSystemVersion,
+            downloadURL: manifest.downloadURL,
+            sha256: manifest.sha256,
+            size: manifest.size,
+            signature: manifest.signature,
+            signatureV2: Data(repeating: 0, count: 64).base64EncodedString(),
+            notes: manifest.notes
+        )
+        #expect(throws: AppUpdateError.signatureMismatch) {
+            try badSigV2.verify(publicKeyBase64: pubB64)
+        }
+
+        // Legacy v1 JSON without signatureV2 decodes cleanly and strips unauthenticated notes
+        let legacyJSON = """
+        {
+          "version": "\(manifest.version)",
+          "build": \(manifest.build),
+          "publishedAt": "\(manifest.publishedAt)",
+          "minimumSystemVersion": "\(manifest.minimumSystemVersion)",
+          "downloadURL": "\(manifest.downloadURL)",
+          "sha256": "\(manifest.sha256)",
+          "size": \(manifest.size),
+          "signature": "\(manifest.signature)",
+          "notes": "- 未经签名保护的说明"
+        }
+        """
+        let decodedV1 = try JSONDecoder().decode(AppUpdateManifest.self, from: Data(legacyJSON.utf8))
+        #expect(decodedV1.signatureV2 == nil)
+        let verifiedV1 = try decodedV1.verify(publicKeyBase64: pubB64)
+        #expect(verifiedV1.notes.isEmpty)
     }
 
     @Test func concurrentRestoreCachedStageAndCheckAndStagePreserveTempStaging() async throws {
