@@ -363,7 +363,7 @@ private struct BoardingPassInspector: View {
                     .buttonStyle(SoftPress())
                     .focusEffectDisabled()
                     .accessibilityIdentifier("region.trigger")
-                    .popover(isPresented: $showRegionFilter, arrowEdge: .bottom) {
+                    .meridianPopover(isPresented: $showRegionFilter, arrowEdge: .bottom, scheme: store.theme.scheme) {
                         RegionPickerMenu(counts: store.areaCounts, selected: .region(store.region)) { scope in
                             if case .region(let area) = scope { store.region = area }
                             showRegionFilter = false
@@ -568,6 +568,7 @@ private struct BoardingPassCard: View {
                     Text(ms.map { "\($0) ms" } ?? (node?.latencyFailed == true ? "重测" : "测速"))
                         .font(.telemetry(11, .bold))
                         .foregroundStyle(ms != nil ? tone.ink : P.inkSecondary)
+                        .lineLimit(1)
                         .padding(.horizontal, 8.5)
                         .padding(.vertical, 2.5)
                         .background(ms != nil ? tone.wash : P.recessed, in: Capsule())
@@ -577,6 +578,7 @@ private struct BoardingPassCard: View {
                 .disabled(node == nil || !store.canPing)
                 .help("重新测量当前主航线延迟")
                 .accessibilityIdentifier("node.ping")
+                .fixedMetricSlot(width: TelemetryLayout.boardingPassLatencyWidth)
             }
 
             // Middle: Origin IATA ✈ Destination IATA
@@ -777,13 +779,13 @@ private struct BoardingPassCard: View {
                 lineWidth: 0.95
             )
         )
-        .popover(
+        .meridianPopover(
             isPresented: $showPurityPopover,
             attachmentAnchor: .point(.init(x: 1.0, y: 0.84)),
-            arrowEdge: .trailing
+            arrowEdge: .trailing,
+            scheme: store.theme.scheme
         ) {
             PurityDetailPopover(store: store)
-                .preferredColorScheme(store.theme.scheme)
         }
     }
 }
@@ -871,6 +873,7 @@ private struct InspectorCandidateRow: View {
             .help(node.name + "\n" + node.displayMeta + "\n" + node.locationHelp)
 
             LatencyButton(store: store, node: node, compact: true)
+                .fixedMetricSlot(width: TelemetryLayout.compactLatencyPillWidth)
         }
         .padding(.leading, 10)
         .padding(.trailing, 7)
@@ -952,6 +955,7 @@ struct CandidateLabel: View {
             .accessibilityAddTraits(pending ? .isSelected : [])
             .help(node.name + "\n" + node.displayMeta + "\n" + node.locationHelp)
             LatencyButton(store: store, node: node, compact: true)
+                .fixedMetricSlot(width: TelemetryLayout.compactLatencyPillWidth)
         }
         .frame(height: 33).padding(.horizontal, 7)
         .background(

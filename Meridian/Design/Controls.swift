@@ -35,7 +35,7 @@ struct SlidingPill<Item: Hashable>: View {
                 Group {
                     if mode == .quiet {
                         Capsule()
-                            .fill(dark ? Color.white.opacity(0.15) : Color.white.opacity(0.96))
+                            .fill(MeridianSurfaceFill.activePill(dark: dark))
                             .overlay(Capsule().strokeBorder(P.hairline, lineWidth: 0.6))
                             .shadow(color: .black.opacity(dark ? 0.22 : 0.06), radius: 2.5, y: 1)
                     } else {
@@ -229,6 +229,24 @@ struct OutlineAction: ButtonStyle {
 
 struct Hairline: View {
     var body: some View { Rectangle().fill(P.hairline).frame(height: 0.7) }
+}
+
+struct FixedMetricSlot: ViewModifier {
+    let width: CGFloat
+    var alignment: Alignment = .trailing
+
+    func body(content: Content) -> some View {
+        content
+            .lineLimit(1)
+            .frame(width: width, alignment: alignment)
+            .transaction { $0.animation = nil }
+    }
+}
+
+extension View {
+    func fixedMetricSlot(width: CGFloat, alignment: Alignment = .trailing) -> some View {
+        modifier(FixedMetricSlot(width: width, alignment: alignment))
+    }
 }
 
 struct Tag: View {

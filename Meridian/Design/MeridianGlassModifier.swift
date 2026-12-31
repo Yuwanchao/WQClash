@@ -5,6 +5,70 @@ enum GlassTier {
     case spatialSheet, workspaceSheet, floatingPanel, deckCard, popover, pillThumb
 }
 
+enum MeridianSurfaceFill {
+    static func selectedCard(dark: Bool) -> LinearGradient {
+        LinearGradient(
+            colors: dark
+                ? [Color.white.opacity(0.10), P.sky.opacity(0.12)]
+                : [Color.white.opacity(0.86), Color(rgb: 0xECF5FD, opacity: 0.82)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    static func activePill(dark: Bool) -> Color {
+        dark ? Color.white.opacity(0.15) : Color.white.opacity(0.88)
+    }
+
+    static func iconBadge(dark: Bool) -> Color {
+        dark ? Color.white.opacity(0.065) : Color.white.opacity(0.84)
+    }
+}
+
+private struct MeridianThemeSchemeKey: EnvironmentKey {
+    static let defaultValue: ColorScheme? = nil
+}
+
+extension EnvironmentValues {
+    var meridianThemeScheme: ColorScheme? {
+        get { self[MeridianThemeSchemeKey.self] }
+        set { self[MeridianThemeSchemeKey.self] = newValue }
+    }
+}
+
+private struct MeridianPopoverModifier<PopoverContent: View>: ViewModifier {
+    @Environment(\.meridianThemeScheme) private var themeScheme
+    @Binding var isPresented: Bool
+    let attachmentAnchor: PopoverAttachmentAnchor
+    let arrowEdge: Edge?
+    let preferredScheme: ColorScheme?
+    let popoverContent: @MainActor () -> PopoverContent
+
+    func body(content: Content) -> some View {
+        let resolvedScheme = preferredScheme ?? themeScheme
+        if let arrowEdge {
+            content.popover(
+                isPresented: $isPresented,
+                attachmentAnchor: attachmentAnchor,
+                arrowEdge: arrowEdge
+            ) {
+                popoverContent()
+                    .preferredColorScheme(resolvedScheme)
+                    .environment(\.meridianThemeScheme, resolvedScheme)
+            }
+        } else {
+            content.popover(
+                isPresented: $isPresented,
+                attachmentAnchor: attachmentAnchor
+            ) {
+                popoverContent()
+                    .preferredColorScheme(resolvedScheme)
+                    .environment(\.meridianThemeScheme, resolvedScheme)
+            }
+        }
+    }
+}
+
 struct MeridianGlassModifier: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceTransparency) private var reduce
@@ -91,14 +155,14 @@ struct MeridianGlassModifier: ViewModifier {
     private func glassSurface(in shape: RoundedRectangle) -> some View {
         #if compiler(>=6.2)
         if #available(macOS 26, *) {
-            ZStack {
-                if tier == .popover || tier == .spatialSheet || tier == .workspaceSheet || tier == .floatingPanel {
+            if tier == .popover || tier == .spatialSheet || tier == .workspaceSheet || tier == .floatingPanel {
+                ZStack {
                     Color.clear.glassEffect(.regular, in: shape)
-                } else {
-                    Color.clear.glassEffect(.regular.tint(tint), in: shape)
-                        .opacity(tier == .deckCard ? 0.86 : 0.96)
+                    shape.fill(tint)
                 }
-                shape.fill(tint)
+            } else {
+                Color.clear.glassEffect(.regular.tint(tint), in: shape)
+                    .opacity(tier == .deckCard ? 0.86 : 0.96)
             }
         } else {
             legacyMaterialSurface(in: shape)
@@ -126,6 +190,24 @@ extension View {
         modifier(MeridianGlassModifier(tier: tier, cornerRadius: cornerRadius))
     }
 
+    func meridianPopover<Content: View>(
+        isPresented: Binding<Bool>,
+        attachmentAnchor: PopoverAttachmentAnchor = .rect(.bounds),
+        arrowEdge: Edge? = nil,
+        scheme: ColorScheme? = nil,
+        @ViewBuilder content: @escaping @MainActor () -> Content
+    ) -> some View {
+        modifier(
+            MeridianPopoverModifier(
+                isPresented: isPresented,
+                attachmentAnchor: attachmentAnchor,
+                arrowEdge: arrowEdge,
+                preferredScheme: scheme,
+                popoverContent: content
+            )
+        )
+    }
+
     func washed(_ tone: Tone, radius: CGFloat = 8) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return self.background(tone.wash, in: shape)
@@ -151,27 +233,34 @@ struct Vibrancy: NSViewRepresentable {
 
 struct Atmosphere: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduce
     var body: some View {
         let dark = scheme == .dark
-        GeometryReader { bounds in
-            ZStack {
-                Vibrancy(material: .underWindowBackground, blending: .behindWindow)
-                LinearGradient(
-                    colors: dark
-                        ? [Color(rgb: 0x0A0E15, opacity: 0.97), Color(rgb: 0x0E131D, opacity: 0.98)]
-                        : [Color(rgb: 0xEAEEF4, opacity: 0.96), Color(rgb: 0xE2E8F0, opacity: 0.97)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                RadialGradient(
-                    colors: [
-                        Color(rgb: dark ? 0x2A5885 : 0x7E9FC0, opacity: dark ? 0.09 : 0.08),
-                        .clear
-                    ],
-                    center: .top,
-                    startRadius: 0,
-                    endRadius: max(bounds.size.width * 0.58, 400)
-                )
+        Group {
+            if reduce {
+                Color(rgb: dark ? 0x0C1018 : 0xE6ECF2)
+            } else {
+                GeometryReader { bounds in
+                    ZStack {
+                        Vibrancy(material: .underWindowBackground, blending: .behindWindow)
+                        LinearGradient(
+                            colors: dark
+                                ? [Color(rgb: 0x0A0E15, opacity: 0.97), Color(rgb: 0x0E131D, opacity: 0.98)]
+                                : [Color(rgb: 0xEAEEF4, opacity: 0.96), Color(rgb: 0xE2E8F0, opacity: 0.97)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        RadialGradient(
+                            colors: [
+                                Color(rgb: dark ? 0x2A5885 : 0x7E9FC0, opacity: dark ? 0.09 : 0.08),
+                                .clear
+                            ],
+                            center: .top,
+                            startRadius: 0,
+                            endRadius: max(bounds.size.width * 0.58, 400)
+                        )
+                    }
+                }
             }
         }.allowsHitTesting(false)
     }

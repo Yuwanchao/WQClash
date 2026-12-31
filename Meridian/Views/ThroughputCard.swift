@@ -25,7 +25,7 @@ struct ThroughputCard: View {
             .focusable(!embedded)
             .focusEffectDisabled()
             .accessibilityIdentifier("window.trigger")
-            .popover(isPresented: $menu,arrowEdge: .bottom) {
+            .meridianPopover(isPresented: $menu, arrowEdge: .bottom, scheme: store.theme.scheme) {
                 VStack(spacing: 2) {
                     ForEach([10,30,60],id: \.self) { time in
                         GhostRow(title: "最近 " + windowText(time),selected: time == store.minutes) {
@@ -130,8 +130,7 @@ private struct TrafficGraph: View {
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
-            let axisDigits = max(scaleLabel(ceiling).count,scaleLabel(ceiling/2).count)
-            let margin: CGFloat = max(29,CGFloat(axisDigits)*6.7+8)
+            let margin = TelemetryLayout.chartAxisGutter
             let right: CGFloat = 8
             let plotWidth = max(1, size.width - margin - right)
             let end = points.last?.time ?? Date()
