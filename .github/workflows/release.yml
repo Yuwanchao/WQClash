@@ -40,12 +40,52 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ -n "${INPUT_VERSION}" ]]; then
+          set -euo pipefail
+          SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+          BUILD_RE='^[0-9]+$'
+
+          if [[ -n "${INPUT_VERSION:-}" ]]; then
             CLEAN_VER="${INPUT_VERSION#v}"
-            CUR_BUILD=$(awk -F'=' '/^CURRENT_PROJECT_VERSION/ {gsub(/[[:space:]]/, "", $2); print $2}' Build.xcconfig)
-            NEXT_BUILD=$((CUR_BUILD + 1))
-            sed -i '' "s/^MARKETING_VERSION = .*/MARKETING_VERSION = ${CLEAN_VER}/" Build.xcconfig
-            sed -i '' "s/^CURRENT_PROJECT_VERSION = .*/CURRENT_PROJECT_VERSION = ${NEXT_BUILD}/" Build.xcconfig
+            if [[ "${CLEAN_VER}" == *$'\n'* || "${CLEAN_VER}" == *$'\r'* || ! "${CLEAN_VER}" =~ ${SEMVER_RE} ]]; then
+              echo "Error: Invalid release version '${INPUT_VERSION}'. Expected semantic version (e.g., 1.6.3 or v1.6.3)." >&2
+              exit 1
+            fi
+            CUR_BUILD=$(awk -F'=' '/^CURRENT_PROJECT_VERSION[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' Build.xcconfig)
+            if [[ "${CUR_BUILD}" == *$'\n'* || "${CUR_BUILD}" == *$'\r'* || ! "${CUR_BUILD}" =~ ${BUILD_RE} ]]; then
+              echo "Error: Invalid or missing CURRENT_PROJECT_VERSION in Build.xcconfig: '${CUR_BUILD}'." >&2
+              exit 1
+            fi
+            NEXT_BUILD=$((10#${CUR_BUILD} + 1))
+            CLEAN_VER="${CLEAN_VER}" NEXT_BUILD="${NEXT_BUILD}" python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path("Build.xcconfig")
+          clean_ver = os.environ["CLEAN_VER"]
+          next_build = os.environ["NEXT_BUILD"]
+
+          lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+          found_ver = False
+          found_build = False
+          updated = []
+          for line in lines:
+              if line.startswith("MARKETING_VERSION = "):
+                  ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                  updated.append(f"MARKETING_VERSION = {clean_ver}{ending}")
+                  found_ver = True
+              elif line.startswith("CURRENT_PROJECT_VERSION = "):
+                  ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                  updated.append(f"CURRENT_PROJECT_VERSION = {next_build}{ending}")
+                  found_build = True
+              else:
+                  updated.append(line)
+
+          if not found_ver or not found_build:
+              raise SystemExit("Error: Build.xcconfig is missing MARKETING_VERSION or CURRENT_PROJECT_VERSION")
+
+          path.write_text("".join(updated), encoding="utf-8")
+          PY
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             if ! git diff --quiet Build.xcconfig; then
@@ -54,15 +94,23 @@ jobs:
               git push origin HEAD:main
             fi
             TAG="v${CLEAN_VER}"
-          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+          elif [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
             CLEAN_VER="${TAG#v}"
           else
-            CLEAN_VER=$(awk -F'=' '/^MARKETING_VERSION/ {gsub(/[[:space:]]/, "", $2); print $2}' Build.xcconfig)
+            CLEAN_VER=$(awk -F'=' '/^MARKETING_VERSION[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' Build.xcconfig)
             TAG="v${CLEAN_VER}"
           fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${CLEAN_VER}" == *$'\n'* || "${CLEAN_VER}" == *$'\r'* || ! "${CLEAN_VER}" =~ ${SEMVER_RE} ]]; then
+            echo "Error: Invalid resolved release version '${CLEAN_VER}'." >&2
+            exit 1
+          fi
+          if [[ "${TAG}" == *$'\n'* || "${TAG}" == *$'\r'* || ! "${TAG}" =~ ${TAG_RE} ]]; then
+            echo "Error: Invalid resolved release tag '${TAG}'." >&2
+            exit 1
+          fi
+          printf 'tag=%s\nversion=%s\n' "${TAG}" "${CLEAN_VER}" >> "$GITHUB_OUTPUT"
 
       - name: Cache pinned Mihomo arm64 runtime
         uses: actions/cache@v4
