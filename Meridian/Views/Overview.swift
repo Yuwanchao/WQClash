@@ -190,27 +190,11 @@ private struct BoardingPassInspector: View {
         return "该地区暂无其他备选航线"
     }
 
-    private func splitRole(for nodeID: String) -> (String, Tone)? {
-        guard store.mode == .rule else { return nil }
-        for group in store.groups where group.name != store.primaryGroup && group.name != "GLOBAL" && group.selected == nodeID {
-            let lower = group.name.lowercased()
-            if lower.contains("github") || lower.contains("dev") {
-                return ("GitHub 分流执飞中", .jade)
-            }
-            if group.name.contains("流媒体") || lower.contains("youtube") || lower.contains("video") || lower.contains("media") || lower.contains("netflix") {
-                return ("\(group.name)执飞中", .wisteria)
-            }
-            if lower.contains("ai") || lower.contains("openai") || lower.contains("claude") {
-                return ("AI 专线分流执飞中", .coral)
-            }
-            return ("\(group.name) 分流中", .sky)
-        }
-        return nil
-    }
-
     var body: some View {
         let innerWidth = width - 36
         let modeItemWidth = floor((innerWidth - 6) / 3)
+        let pool = store.pool
+        let splitRoles = store.splitRoles
 
         VStack(spacing: 12) {
             // 1. Header + Outbound Mode Switch
@@ -302,8 +286,8 @@ private struct BoardingPassInspector: View {
                         .font(.ui(11.3, .medium))
                         .foregroundStyle(P.inkTertiary)
                     Spacer(minLength: 4)
-                    if !store.pool.isEmpty {
-                        Button("全部 \(store.pool.count) ›") {
+                    if !pool.isEmpty {
+                        Button("全部 \(pool.count) ›") {
                             store.groupTab = store.primaryGroup
                             store.navigate(.proxies)
                         }
@@ -329,7 +313,7 @@ private struct BoardingPassInspector: View {
                                 InspectorCandidateRow(
                                     store: store,
                                     node: node,
-                                    splitRole: splitRole(for: node.id)
+                                    splitRole: splitRoles[node.id]
                                 )
                             }
                         }
@@ -408,7 +392,7 @@ private struct BoardingPassInspector: View {
                     }
                     .buttonStyle(SoftPress())
                     .focusEffectDisabled()
-                    .disabled((!store.picking && !store.canRoute) || store.pool.isEmpty)
+                    .disabled((!store.picking && !store.canRoute) || pool.isEmpty)
                     .accessibilityIdentifier("node.best")
                 }
 
@@ -460,21 +444,7 @@ private struct BoardingPassInspector: View {
 
                     Spacer(minLength: 4)
 
-                    Button {
-                        store.openSettings(.network)
-                    } label: {
-                        let memText = store.telemetry.memory.map { " · \($0 / 1048576) MB" } ?? ""
-                        let coreText = (!store.demo && !store.proxyEnabled) ? "内核已停止" : "Mihomo arm64\(memText)"
-                        Text(coreText)
-                            .font(.telemetry(10.8, .medium))
-                            .foregroundStyle(P.inkTertiary)
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                    .buttonStyle(SoftPress())
-                    .focusEffectDisabled()
-                    .help("打开内核与网络设置")
-                    .accessibilityIdentifier("settings.core")
+                    CoreMemoryFooterButton(store: store)
                 }
                 .padding(.horizontal, 2)
             }
@@ -483,11 +453,33 @@ private struct BoardingPassInspector: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .meridianGlass(.spatialSheet, cornerRadius: 22)
         .contextMenu {
-            if store.canLocate && store.pool.count > 1 {
-                Button(store.scanning == nil ? "定位本组全部出口" : "停止定位") { store.locateGroup(store.pool) }
+            if store.canLocate && pool.count > 1 {
+                Button(store.scanning == nil ? "定位本组全部出口" : "停止定位") { store.locateGroup(pool) }
                     .disabled(store.scanning == nil && (store.probing || store.switching || store.busy))
             }
         }
+    }
+}
+
+private struct CoreMemoryFooterButton: View {
+    let store: AppStore
+
+    var body: some View {
+        Button {
+            store.openSettings(.network)
+        } label: {
+            let memText = store.telemetry.memory.map { " · \($0 / 1048576) MB" } ?? ""
+            let coreText = (!store.demo && !store.proxyEnabled) ? "内核已停止" : "Mihomo arm64\(memText)"
+            Text(coreText)
+                .font(.telemetry(10.8, .medium))
+                .foregroundStyle(P.inkTertiary)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .buttonStyle(SoftPress())
+        .focusEffectDisabled()
+        .help("打开内核与网络设置")
+        .accessibilityIdentifier("settings.core")
     }
 }
 

@@ -486,13 +486,13 @@ struct GeometryTests {
             GeoCoord(35, 110), GeoCoord(35, 130), GeoCoord(20, 130)
         ]
         let antimeridianEast: [GeoCoord] = [
-            GeoCoord(10, 179.98), GeoCoord(25, 179.99), GeoCoord(25, 175), GeoCoord(10, 175)
+            GeoCoord(10, 175), GeoCoord(10, 179.98), GeoCoord(25, 179.99), GeoCoord(25, 175)
         ]
         let antimeridianWest: [GeoCoord] = [
-            GeoCoord(10, -179.99), GeoCoord(25, -179.98), GeoCoord(25, -174), GeoCoord(10, -174)
+            GeoCoord(10, -174), GeoCoord(10, -179.99), GeoCoord(25, -179.98), GeoCoord(25, -174)
         ]
         let polarSeam: [GeoCoord] = [
-            GeoCoord(89.9, 120), GeoCoord(89.95, 145), GeoCoord(72, 145), GeoCoord(72, 120)
+            GeoCoord(72, 120), GeoCoord(89.9, 120), GeoCoord(89.95, 145), GeoCoord(72, 145)
         ]
         let tinyReef: [GeoCoord] = [
             GeoCoord(25.0, 150.0), GeoCoord(25.01, 150.0), GeoCoord(25.01, 150.01), GeoCoord(25.0, 150.01)
@@ -570,7 +570,7 @@ struct GeometryTests {
         let viewport = MercatorViewport(size: size, extent: MercatorViewport.Extent(), stage: .spatial(for: size))
         let rings: [[GeoCoord]] = [
             [GeoCoord(20, 110), GeoCoord(35, 110), GeoCoord(35, 130), GeoCoord(20, 130)],
-            [GeoCoord(10, 179.98), GeoCoord(25, 179.99), GeoCoord(25, 175), GeoCoord(10, 175)],
+            [GeoCoord(10, 175), GeoCoord(10, 179.98), GeoCoord(25, 179.99), GeoCoord(25, 175)],
             [GeoCoord(25.0, 155.0), GeoCoord(25.25, 155.0), GeoCoord(25.25, 155.25), GeoCoord(25.0, 155.25)],
             [GeoCoord(30, 120)] // Single-vertex ring is skipped without projecting.
         ]
