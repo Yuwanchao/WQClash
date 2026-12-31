@@ -15,6 +15,12 @@ public struct ProfileContent: Sendable, Equatable {
 
 public enum ConfigBuilder {
     static let maximumBytes = 12 * 1024 * 1024
+    @TaskLocal static var parseObserver: (@Sendable () -> Void)?
+
+    struct Prepared {
+        let node: Node
+        let count: Int
+    }
     private static let allowed: Set<String> = [
         "proxies","proxy-groups","proxy-providers","rule-providers","rules","sub-rules",
         "mode","log-level","hosts","ipv6","unified-delay","tcp-concurrent","global-client-fingerprint",
@@ -76,6 +82,7 @@ public enum ConfigBuilder {
     }
 
     private static func parse(_ text: String) throws -> Node {
+        parseObserver?()
         guard text.utf8.count <= maximumBytes else { throw MeridianError.oversized }
         var yaml = try SecureSubscriptionSource.decodePayload(text)
         if yaml.first == "\u{feff}" { yaml.removeFirst() }
@@ -180,9 +187,13 @@ public enum ConfigBuilder {
         return result
     }
 
-    static func count(_ profile: ProfileContent) throws -> Int {
+    static func prepare(_ profile: ProfileContent) throws -> Prepared {
         let node = try merged(profile)
-        return node["proxies"]?.sequence?.count ?? 0
+        return Prepared(node: node, count: node["proxies"]?.sequence?.count ?? 0)
+    }
+
+    static func count(_ profile: ProfileContent) throws -> Int {
+        try prepare(profile).count
     }
 
     static func build(profile: ProfileContent, mixedPort: UInt16, controller: UInt16, secret: String,
@@ -190,7 +201,17 @@ public enum ConfigBuilder {
                       exitChannels: [ExitChannel] = []) throws -> String {
         guard LocalEndpoint.allowed(mixedPort), LocalEndpoint.allowed(controller), controller != mixedPort,
               !secret.isEmpty else { throw MeridianError.unsafeConfiguration }
-        var node = try merged(profile)
+        let prepared = try prepare(profile)
+        return try build(prepared: prepared, mixedPort: mixedPort, controller: controller, secret: secret,
+                         mode: mode, exitChannel: exitChannel, exitChannels: exitChannels)
+    }
+
+    static func build(prepared: Prepared, mixedPort: UInt16, controller: UInt16, secret: String,
+                      mode: RouteMode? = nil, exitChannel: ExitChannel? = nil,
+                      exitChannels: [ExitChannel] = []) throws -> String {
+        guard LocalEndpoint.allowed(mixedPort), LocalEndpoint.allowed(controller), controller != mixedPort,
+              !secret.isEmpty else { throw MeridianError.unsafeConfiguration }
+        var node = prepared.node
         let allChannels = exitChannels.isEmpty ? (exitChannel.map { [$0] } ?? []) : exitChannels
         if !allChannels.isEmpty {
             var usedPorts: Set<UInt16> = [mixedPort, controller]

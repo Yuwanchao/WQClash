@@ -163,14 +163,15 @@ public actor ProfileVault {
     private func validate(_ item: Saved) async throws -> Saved {
         try Task.checkCancellation()
         var item = item
-        item.record.count = try ConfigBuilder.count(item.content)
+        let prepared = try ConfigBuilder.prepare(item.content)
+        item.record.count = prepared.count
         item.record.hasOverrides = ConfigBuilder.hasEffectiveOverrides(item.overrides)
         try PrivateFiles.directory(root)
         let runtime = try CoreRuntime(root:root,executable:executable,geo:true)
         defer { runtime.discard() }
         let port = try LocalEndpoint.freePort()
         let controller = try LocalEndpoint.freePort(excluding:[port])
-        let yaml = try ConfigBuilder.build(profile:item.content, mixedPort:port, controller:controller,
+        let yaml = try ConfigBuilder.build(prepared:prepared, mixedPort:port, controller:controller,
                                            secret:UUID().uuidString)
         try PrivateFiles.write(Data(yaml.utf8),to:runtime.file)
         try await runtime.validate()

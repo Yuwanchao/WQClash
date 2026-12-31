@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Testing
 import Yams
 @testable import MeridianCore
@@ -259,5 +260,140 @@ struct ProfileTests {
             #expect(throws:MeridianError.invalidURL) { _ = try SecureSubscriptionSource.parse(value) }
         }
         #expect(try SecureSubscriptionSource.parse(" https://example.test/a?key=one%20two ").host == "example.test")
+    }
+
+    @Test func preparedBuildMatchesProfileBuildAndErrorPrecedence() throws {
+        let overlay = """
+        mode: global
+        hosts:
+          example2.test: 127.0.0.2
+        rules:
+          - DOMAIN-SUFFIX,example.test,DIRECT
+          - MATCH,节点选择
+        """
+        let profile = ProfileContent(yaml: Self.sample, overrides: overlay)
+        let prepared = try ConfigBuilder.prepare(profile)
+        #expect(prepared.count == (try ConfigBuilder.count(profile)))
+
+        let direct = try ConfigBuilder.build(profile: profile, mixedPort: 7907, controller: 55916, secret: "private")
+        let fromPrepared = try ConfigBuilder.build(prepared: prepared, mixedPort: 7907, controller: 55916, secret: "private")
+        #expect(fromPrepared == direct)
+
+        // Reusing the same Prepared with different runtime parameters must not mutate prepared.node
+        let channel = ExitChannel(port: 56191)
+        let directChannel = try ConfigBuilder.build(profile: profile, mixedPort: 7907, controller: 55916,
+                                                    secret: "private", mode: .rule, exitChannel: channel)
+        let preparedChannel = try ConfigBuilder.build(prepared: prepared, mixedPort: 7907, controller: 55916,
+                                                      secret: "private", mode: .rule, exitChannel: channel)
+        #expect(preparedChannel == directChannel)
+        let rebuilt = try ConfigBuilder.build(prepared: prepared, mixedPort: 7907, controller: 55916, secret: "private")
+        #expect(rebuilt == direct)
+
+        // Endpoint and secret guards must run before YAML parsing in build(profile:...)
+        let invalidProfile = ProfileContent(yaml: "proxies: [")
+        let parseCount = OSAllocatedUnfairLock(initialState: 0)
+        ConfigBuilder.$parseObserver.withValue({ parseCount.withLock { $0 += 1 } }) {
+            #expect(throws: MeridianError.unsafeConfiguration) {
+                _ = try ConfigBuilder.build(profile: invalidProfile, mixedPort: 0, controller: 55916, secret: "private")
+            }
+            #expect(throws: MeridianError.unsafeConfiguration) {
+                _ = try ConfigBuilder.build(profile: invalidProfile, mixedPort: 7907, controller: 7907, secret: "private")
+            }
+            #expect(throws: MeridianError.unsafeConfiguration) {
+                _ = try ConfigBuilder.build(profile: invalidProfile, mixedPort: 7907, controller: 55916, secret: "")
+            }
+        }
+        #expect(parseCount.withLock { $0 } == 0)
+
+        for port in [UInt16(7907), 55916, 0] {
+            #expect(throws: MeridianError.unsafeConfiguration) {
+                _ = try ConfigBuilder.build(prepared: prepared, mixedPort: 7907, controller: 55916,
+                                            secret: "private", exitChannel: ExitChannel(port: port))
+            }
+        }
+        #expect(throws: MeridianError.unsafeConfiguration) {
+            _ = try ConfigBuilder.build(prepared: prepared, mixedPort: 0, controller: 55916, secret: "private")
+        }
+        #expect(throws: MeridianError.unsafeConfiguration) {
+            _ = try ConfigBuilder.build(prepared: prepared, mixedPort: 7907, controller: 55916, secret: "")
+        }
+    }
+
+    @Test func vaultValidationParsesSubscriptionYAMLOnce() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = TestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+
+        let parseCount = OSAllocatedUnfairLock(initialState: 0)
+        let record = try await ConfigBuilder.$parseObserver.withValue({ parseCount.withLock { $0 += 1 } }) {
+            try await vault.addLocal(name: "单次解析", yaml: Self.sample)
+        }
+        #expect(record.count == 2)
+        #expect(parseCount.withLock { $0 } == 1)
+
+        parseCount.withLock { $0 = 0 }
+        try await ConfigBuilder.$parseObserver.withValue({ parseCount.withLock { $0 += 1 } }) {
+            try await vault.setOverrides("mode: global", for: record.id)
+        }
+        // Once for base subscription YAML and once for non-empty overrides (2 total, not 4)
+        #expect(parseCount.withLock { $0 } == 2)
+
+        parseCount.withLock { $0 = 0 }
+        try await ConfigBuilder.$parseObserver.withValue({ parseCount.withLock { $0 += 1 } }) {
+            try await vault.refresh(record.id, address: "https://example.invalid/once")
+        }
+        #expect(parseCount.withLock { $0 } == 2)
+
+        // Invalid YAML must fail during prepare(_:) before touching disk
+        let invalidRoot = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: invalidRoot) }
+        let invalidVault = ProfileVault(root: invalidRoot, executable: Fixtures.helper, source: source)
+        await #expect(throws: MeridianError.invalidYAML) {
+            _ = try await invalidVault.addLocal(name: "无效配置", yaml: "proxies: [")
+        }
+        #expect(!FileManager.default.fileExists(atPath: invalidRoot.path))
+    }
+
+    @Test func benchmarkLargeSubscriptionValidationBuild() throws {
+        let proxyTotal = 500
+        var lines = ["proxies:"]
+        lines.reserveCapacity(proxyTotal + 4)
+        for i in 1...proxyTotal {
+            lines.append("  - {name: 节点-\(i), type: http, server: 127.0.0.1, port: \(20000 + i)}")
+        }
+        lines.append("rules:")
+        lines.append("  - MATCH,节点选择")
+        let profile = ProfileContent(yaml: lines.joined(separator: "\n"))
+        let clock = ContinuousClock()
+
+        let singleParseCount = OSAllocatedUnfairLock(initialState: 0)
+        var singleOutput = ""
+        var singleCount = 0
+        let singleDuration = try clock.measure {
+            try ConfigBuilder.$parseObserver.withValue({ singleParseCount.withLock { $0 += 1 } }) {
+                let prepared = try ConfigBuilder.prepare(profile)
+                singleCount = prepared.count
+                singleOutput = try ConfigBuilder.build(prepared: prepared, mixedPort: 7907,
+                                                       controller: 55916, secret: "bench-secret")
+            }
+        }
+
+        let doubleParseCount = OSAllocatedUnfairLock(initialState: 0)
+        var doubleOutput = ""
+        var doubleCount = 0
+        let doubleDuration = try clock.measure {
+            try ConfigBuilder.$parseObserver.withValue({ doubleParseCount.withLock { $0 += 1 } }) {
+                doubleCount = try ConfigBuilder.count(profile)
+                doubleOutput = try ConfigBuilder.build(profile: profile, mixedPort: 7907,
+                                                       controller: 55916, secret: "bench-secret")
+            }
+        }
+
+        #expect(singleCount == proxyTotal && doubleCount == proxyTotal)
+        #expect(singleOutput == doubleOutput)
+        #expect(singleParseCount.withLock { $0 } == 1)
+        #expect(doubleParseCount.withLock { $0 } == 2)
+        #expect(singleDuration >= .zero && doubleDuration >= .zero)
     }
 }
