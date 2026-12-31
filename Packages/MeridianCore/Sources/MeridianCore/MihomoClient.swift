@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct CoreConfiguration: Decodable, Sendable {
     public struct Tunnel: Decodable, Sendable { public let enable: Bool }
@@ -170,20 +171,35 @@ private actor ExitLane {
 /// One controller session per child. A controller request cannot change the destination,
 /// inherit the system proxy, follow a redirect or leave credentials on disk.
 public final class MihomoClient: Sendable {
+    struct MetadataKey: Hashable, Sendable {
+        let name: String
+        let isDirect: Bool
+    }
+
+    private struct SessionCache: Sendable {
+        var metadata: [MetadataKey: NodeGeography.Metadata] = [:]
+        var latestCatalogue: NodeCatalogue?
+        var closed = false
+    }
+
     private let port: UInt16
     private let token: String
     private let session: URLSession
     let exitChannels: [ExitChannel]
     private let exitLanes: [ExitLane]
+    private let cache = OSAllocatedUnfairLock(initialState: SessionCache())
+    private let classifyNode: @Sendable (String, String) -> NodeGeography.Metadata
     var exitChannel: ExitChannel? { exitChannels.first }
 
-    init(port: UInt16, token: String, exitChannel: ExitChannel? = nil, exitChannels: [ExitChannel] = []) throws {
+    init(port: UInt16, token: String, exitChannel: ExitChannel? = nil, exitChannels: [ExitChannel] = [],
+         classifier: @escaping @Sendable (String, String) -> NodeGeography.Metadata = { NodeGeography.classify(name: $0, type: $1) }) throws {
         guard LocalEndpoint.allowed(port), !token.isEmpty else { throw MeridianError.unsafeConfiguration }
         self.port = port
         self.token = token
         let channels = exitChannels.isEmpty ? (exitChannel.map { [$0] } ?? []) : exitChannels
         self.exitChannels = channels
         self.exitLanes = channels.map { _ in ExitLane() }
+        self.classifyNode = classifier
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.httpMaximumConnectionsPerHost = 48
@@ -195,8 +211,22 @@ public final class MihomoClient: Sendable {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration:config, delegate:RejectRedirect(), delegateQueue:nil)
     }
-    deinit { session.invalidateAndCancel() }
-    func closeSession() { session.invalidateAndCancel() }
+    deinit {
+        session.invalidateAndCancel()
+        cache.withLock {
+            $0.closed = true
+            $0.metadata.removeAll()
+            $0.latestCatalogue = nil
+        }
+    }
+    func closeSession() {
+        session.invalidateAndCancel()
+        cache.withLock {
+            $0.closed = true
+            $0.metadata.removeAll()
+            $0.latestCatalogue = nil
+        }
+    }
 
     func request(_ path: [String], verb: String = "GET", query: [URLQueryItem] = [],
                  payload: [String:String]? = nil, socket: Bool = false, timeout: Double = 5) throws -> URLRequest {
@@ -290,7 +320,25 @@ public final class MihomoClient: Sendable {
             }
         }
         for channel in exitChannels { values[channel.selector] = nil }
-        return NodeCatalogue(values)
+        let existing = cache.withLock { $0.metadata }
+        var additions = [MetadataKey: NodeGeography.Metadata]()
+        let graph = NodeCatalogue(values) { name, type in
+            let key = MetadataKey(name: name, isDirect: type.lowercased() == "direct")
+            if let hit = existing[key] ?? additions[key] {
+                return hit
+            }
+            let computed = classifyNode(name, type)
+            additions[key] = computed
+            return computed
+        }
+        cache.withLock { state in
+            guard !state.closed else { return }
+            if !additions.isEmpty {
+                state.metadata.merge(additions) { _, new in new }
+            }
+            state.latestCatalogue = graph
+        }
+        return graph
     }
 
     func withPinnedExit<T: Sendable>(_ name: String, slot: Int,
@@ -335,14 +383,21 @@ public final class MihomoClient: Sendable {
     }
 
     public func select(node: String, group: String) async throws -> NodeCatalogue {
-        let before = try await catalogue()
-        guard let operations = before.route(to:node, in:group) else { throw MeridianError.staleSelection }
-        for (group,member) in operations.reversed() {
+        let cached = cache.withLock { $0.latestCatalogue }
+        let operations: [(String, String)]
+        if let planned = cached?.route(to: node, in: group) {
+            operations = planned
+        } else {
+            let fresh = try await catalogue()
+            guard let planned = fresh.route(to: node, in: group) else { throw MeridianError.staleSelection }
+            operations = planned
+        }
+        for (targetGroup, member) in operations.reversed() {
             try Task.checkCancellation()
-            _ = try await data(request(["proxies",group],verb:"PUT",payload:["name":member]))
+            _ = try await data(request(["proxies", targetGroup], verb: "PUT", payload: ["name": member]))
         }
         let after = try await catalogue()
-        guard after.selected(in:group) == node else { throw MeridianError.staleSelection }
+        guard after.selected(in: group) == node else { throw MeridianError.staleSelection }
         return after
     }
 

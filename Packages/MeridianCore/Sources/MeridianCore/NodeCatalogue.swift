@@ -8,7 +8,8 @@ public struct NodeCatalogue: Sendable {
     public let directSelections: [String:String]
     private let values: [String:RemoteProxy]
 
-    init(_ values: [String:RemoteProxy]) {
+    init(_ values: [String:RemoteProxy],
+         metadata: ((String, String) -> NodeGeography.Metadata)? = nil) {
         self.values = values
         var rawChoices = [String:String]()
         for (name, proxy) in values where Self.manual(proxy) && proxy.hidden != true {
@@ -25,7 +26,8 @@ public struct NodeCatalogue: Sendable {
         let ids = Set(leaves)
         nodes = leaves.sorted().compactMap { name in
             guard let info = values[name] else { return nil }
-            var node = FlightNode.live(name, type: info.type, latency: info.delay)
+            let resolved = metadata?(name, info.type) ?? NodeGeography.classify(name: name, type: info.type)
+            var node = FlightNode(name: name, transport: info.type, latency: info.delay, metadata: resolved)
             node.latencyFailed = info.history?.last?.delay == 0
             return node
         }
