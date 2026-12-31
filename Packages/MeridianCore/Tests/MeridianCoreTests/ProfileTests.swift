@@ -18,8 +18,8 @@ private actor TestSource: SubscriptionSource {
 
 private actor DelayedTestSource: SubscriptionSource {
     enum Behavior: Sendable {
-        case succeed(yaml: String, delay: Duration = .zero)
-        case fail(error: any Error, delay: Duration = .zero)
+        case succeed(yaml: String, delay: Duration)
+        case fail(error: any Error, delay: Duration)
     }
 
     private var defaultDelay: Duration
