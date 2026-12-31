@@ -56,10 +56,14 @@ enum AppSheet: Identifiable {
             } catch { report(MeridianError.originUnavailable) }
         }
     }
-    var region = Region.all
+    var region = Region.all {
+        didSet { nodeCache.invalidateRegionAlternatives() }
+    }
     var ipMasked = false
     var minutes = 10
-    var apiSource = Source.demo
+    var apiSource = Source.demo {
+        didSet { nodeCache.invalidateSource() }
+    }
     var proxyEnabled = true
     var proxyStatus = SystemProxyStatus()
     var recoverClearedProxy = UserDefaults.standard.bool(forKey: "recoverClearedProxy") {
@@ -97,20 +101,45 @@ enum AppSheet: Identifiable {
     var testingNodeIDs = Set<String>()
     var picking = false
     var searchFocusTick = 0
-    var mode = RouteMode.rule
+    var mode = RouteMode.rule {
+        didSet {
+            nodeCache.invalidateSplitRoles()
+            cachedSplitRoles = nil
+        }
+    }
     var groupTab = "节点选择"
-    var primaryGroup = "节点选择"
-    var nodes = DemoData.nodes
-    var groups = DemoData.groups
+    var primaryGroup = "节点选择" {
+        didSet {
+            nodeCache.invalidatePrimaryGroup()
+            cachedSplitRoles = nil
+        }
+    }
+    var nodes = DemoData.nodes {
+        didSet { nodeCache.invalidateNodes() }
+    }
+    var groups = DemoData.groups {
+        didSet {
+            nodeCache.invalidateGroups()
+            cachedSplitRoles = nil
+        }
+    }
     var rules = DemoData.rules
-    var activeID: String? = "us-02"
+    var activeID: String? = "us-02" {
+        didSet { nodeCache.invalidateAlternatives() }
+    }
     var pendingNodeID: String?
     var pendingGroup: String?
-    private var nodeHistory = NodeHistory()
+    private var nodeHistory = NodeHistory() {
+        didSet { nodeCache.invalidateAlternatives() }
+    }
     @ObservationIgnored let nodeSearch = NodeSearchIndex()
-    var previousRouteID: String?
+    @ObservationIgnored private let nodeCache = DerivedNodeCache()
+    @ObservationIgnored private var cachedSplitRoles: [String: (String, Tone)]?
+    var previousRouteID: String? {
+        didSet { nodeCache.invalidateAlternatives() }
+    }
     var hoveredID: String?
-    var ripple: (GeoCoord, Date)?
+    var ripple: MapRipple?
     var message: String?
     var issue: String?
     var sheet: AppSheet?
@@ -124,7 +153,9 @@ enum AppSheet: Identifiable {
     var media: [MediaService: ProbeResult] = MediaService.demo
     var profiles: [ProfileRecord] = []
     var activeProfileID: UUID?
-    var sampleProfile = 0
+    var sampleProfile = 0 {
+        didSet { nodeCache.invalidateAreaCounts() }
+    }
     var sampleUpdate = Date().addingTimeInterval(-720)
     var sampleOverrides = ["# 全局专线覆写\nmode: rule\n", "# 日本住宅落地\nmode: rule\n"]
     var shortcutGlobal = false
@@ -189,7 +220,10 @@ enum AppSheet: Identifiable {
     }
 
     var demo: Bool { apiSource == .demo }
-    var active: FlightNode? { nodes.first { $0.id == activeID } }
+    var active: FlightNode? {
+        guard let activeID else { return nil }
+        return nodeCache.nodeIndex(for: nodes)[activeID]
+    }
     var quality: Quality { active?.quality ?? .init() }
     var routeLabel: String {
         if !demo && !proxyEnabled { return "内核已停止" }
@@ -217,23 +251,77 @@ enum AppSheet: Identifiable {
     var visibleGroup: FlightGroup? { groups.first { $0.name == groupTab } }
     var primary: FlightGroup? { groups.first { $0.name == primaryGroup } }
     var currentProfile: ProfileRecord? { profiles.first { $0.id == activeProfileID } }
-    var pool: [FlightNode] { members(in: primary) }
+    var pool: [FlightNode] {
+        nodeCache.pool(nodes: nodes, groups: groups, primaryGroup: primaryGroup, demo: demo)
+    }
     var alternatives: [FlightNode] {
-        nodeHistory.alternatives(in:pool,active:activeID,region:region,retry:previousRouteID)
+        nodeCache.alternatives(
+            nodes: nodes,
+            groups: groups,
+            primaryGroup: primaryGroup,
+            demo: demo,
+            history: nodeHistory,
+            activeID: activeID,
+            region: region,
+            retryID: previousRouteID
+        )
     }
     var menuAlternatives: [FlightNode] {
-        nodeHistory.alternatives(in:pool,active:activeID,region:.all,retry:previousRouteID)
+        nodeCache.menuAlternatives(
+            nodes: nodes,
+            groups: groups,
+            primaryGroup: primaryGroup,
+            demo: demo,
+            history: nodeHistory,
+            activeID: activeID,
+            retryID: previousRouteID
+        )
     }
     var areaCounts: [Region:Int] {
-        if demo { return sampleProfile == 0 ? DemoData.counts : [.all:12, .jp:12] }
-        let list = pool
-        return list.reduce(into:[Region.all:list.count]) { $0[$1.region,default:0] += 1 }
+        nodeCache.areaCounts(
+            nodes: nodes,
+            groups: groups,
+            primaryGroup: primaryGroup,
+            demo: demo,
+            sampleProfile: sampleProfile,
+            demoCounts: DemoData.counts
+        )
     }
-    var areas: Set<Region> { Set(areaCounts.keys) }
+    var areas: Set<Region> {
+        nodeCache.areas(
+            nodes: nodes,
+            groups: groups,
+            primaryGroup: primaryGroup,
+            demo: demo,
+            sampleProfile: sampleProfile,
+            demoCounts: DemoData.counts
+        )
+    }
+    var splitRoles: [String: (String, Tone)] {
+        let currentGroups = groups
+        let currentPrimary = primaryGroup
+        let currentMode = mode
+        if let cached = cachedSplitRoles {
+            return cached
+        }
+        let mapped = nodeCache.splitRoles(
+            groups: currentGroups,
+            primaryGroup: currentPrimary,
+            mode: currentMode
+        ).mapValues { badge -> (String, Tone) in
+            let tone: Tone = switch badge.kind {
+            case .developer: .jade
+            case .media: .wisteria
+            case .ai: .coral
+            case .general: .sky
+            }
+            return (badge.label, tone)
+        }
+        cachedSplitRoles = mapped
+        return mapped
+    }
     func members(in group: FlightGroup?) -> [FlightNode] {
-        guard let group else { return demo ? nodes : [] }
-        let index = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
-        return group.members.compactMap { index[$0] }
+        nodeCache.members(in: group, nodes: nodes, demo: demo)
     }
 
     func start() {
@@ -288,6 +376,7 @@ enum AppSheet: Identifiable {
         demoTimer?.cancel()
         messageTimer?.cancel()
         disconnectStreams()
+        await exitCache.flush()
         await manager.stop()
         return true
     }
@@ -463,7 +552,7 @@ enum AppSheet: Identifiable {
 
     func announce(_ node: FlightNode, smart: Bool, returnToOverview: Bool = false) {
         hoveredID = nil
-        ripple = node.location.map { ($0, Date()) }
+        ripple = node.location.map { MapRipple(coord: $0) }
         let delay = node.latency.map { " · \($0) ms" } ?? ""
         let title = smart ? "已锁定最优航线" : "航线切换"
         toast("\(title)  \(origin.name) → \(node.flag) \(node.displayTitle)\(delay)")

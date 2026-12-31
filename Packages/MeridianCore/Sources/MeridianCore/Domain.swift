@@ -195,13 +195,23 @@ public struct FlightNode: Identifiable, Equatable, Sendable {
         self.quality = quality
     }
 
+    init(name: String, transport: String, latency: Int?, metadata: NodeGeography.Metadata, quality: Quality = .init()) {
+        self.id = name
+        self.name = name
+        self.short = metadata.short
+        self.listedRegion = metadata.listedRegion
+        self.sample = nil
+        self.estimatedPlace = metadata.isInformational ? nil : metadata.estimatedPlace
+        self.displayTitle = metadata.displayTitle
+        self.isInformational = metadata.isInformational
+        self.rateMultiplier = metadata.rateMultiplier
+        self.transport = transport
+        self.latency = latency
+        self.quality = quality
+    }
+
     public static func live(_ name: String, type: String, latency: Int?) -> Self {
-        let informational = NodeGeography.isInformational(name)
-        let estimate = informational ? nil : NodeGeography.estimate(name:name,type:type)
-        let region = estimate?.region ?? (type.lowercased() == "direct" ? .local : .other)
-        let display = NodeGeography.clean(name, region:region)
-        return Self(id:name, name:name, short:display, region:region,
-                    location:nil, transport:type, latency:latency, place:estimate)
+        Self(name: name, transport: type, latency: latency, metadata: NodeGeography.classify(name: name, type: type))
     }
 
     public static func best(in nodes: [Self], region: Region) -> Self? {

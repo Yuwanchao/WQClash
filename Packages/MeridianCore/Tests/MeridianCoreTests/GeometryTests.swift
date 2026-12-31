@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import MeridianCore
@@ -378,5 +379,225 @@ struct GeometryTests {
         #expect(history.window(minutes: 10, limit: 5000).count == 601)
         #expect(Quality(ip: "198.51.100.24").address(masked: true) == "198.51.•••.•••")
         #expect(!Quality(ip: "2001:db8::1").address(masked: true).contains("db8"))
+    }
+
+    private enum PathOp: Equatable {
+        case move(CGPoint)
+        case line(CGPoint)
+        case quad(CGPoint, CGPoint)
+        case curve(CGPoint, CGPoint, CGPoint)
+        case close
+    }
+
+    private func pathOperations(_ path: CGPath) -> [PathOp] {
+        var ops: [PathOp] = []
+        path.applyWithBlock { elementPointer in
+            let element = elementPointer.pointee
+            switch element.type {
+            case .moveToPoint:
+                ops.append(.move(element.points[0]))
+            case .addLineToPoint:
+                ops.append(.line(element.points[0]))
+            case .addQuadCurveToPoint:
+                ops.append(.quad(element.points[0], element.points[1]))
+            case .addCurveToPoint:
+                ops.append(.curve(element.points[0], element.points[1], element.points[2]))
+            case .closeSubpath:
+                ops.append(.close)
+            @unknown default:
+                break
+            }
+        }
+        return ops
+    }
+
+    private func referenceIsMapSeam(_ a: GeoCoord, _ b: GeoCoord) -> Bool {
+        (abs(a.lon) > 179.96 && abs(b.lon) > 179.96 && a.lon * b.lon > 0) ||
+        (abs(a.lat) > 89.8 && abs(b.lat) > 89.8)
+    }
+
+    private func referenceGeometry(
+        _ lines: [[GeoCoord]],
+        viewport: MercatorViewport,
+        size: CGSize,
+        closed: Bool,
+        shelf: Bool = false,
+        seamFree: Bool = false
+    ) -> CGPath {
+        let result = CGMutablePath()
+        let bounds = CGRect(origin: .zero, size: size).insetBy(dx: -9, dy: -9)
+        let circumference = .pi * 2 * viewport.scale
+        for line in lines where line.count > 1 {
+            let points = line.map { viewport.project(latitude: $0.lat, unwrappedLongitude: $0.lon) }
+            var rect = CGRect.null
+            for p in points { rect = rect.union(CGRect(x: p.x, y: p.y, width: 0.001, height: 0.001)) }
+            guard rect.minY < bounds.maxY && rect.maxY > bounds.minY else { continue }
+            if (closed || seamFree), max(rect.width, rect.height) < (shelf ? 2.7 : 0.48) { continue }
+            let start = Int(ceil((bounds.minX - rect.maxX) / circumference))
+            let end = Int(floor((bounds.maxX - rect.minX) / circumference))
+            if end < start { continue }
+            for copy in start...end {
+                let dx = Double(copy) * circumference
+                let path = CGMutablePath()
+                var previous = points[0]
+                var prevVertex = line[0]
+                path.move(to: previous)
+                for index in 1..<points.count {
+                    let p = points[index]
+                    let v = line[index]
+                    if seamFree && referenceIsMapSeam(prevVertex, v) {
+                        path.move(to: p)
+                        previous = p
+                        prevVertex = v
+                        continue
+                    }
+                    if index + 1 < points.count && abs(p.x - previous.x) + abs(p.y - previous.y) < (shelf ? 1.7 : 0.55) { continue }
+                    path.addLine(to: p)
+                    previous = p
+                    prevVertex = v
+                }
+                if closed {
+                    path.closeSubpath()
+                } else if seamFree, let firstV = line.first, let firstP = points.first, !referenceIsMapSeam(prevVertex, firstV) {
+                    path.addLine(to: firstP)
+                }
+                result.addPath(path, transform: CGAffineTransform(translationX: dx, y: 0))
+            }
+        }
+        return result
+    }
+
+    @Test func singlePassLandPathsMatchMultiPassReferenceAcrossLenses() throws {
+        let size = CGSize(width: 1280, height: 820)
+        let stage = MercatorViewport.Stage.spatial(for: size)
+        let viewports = [
+            MercatorViewport(size: size, extent: MercatorViewport.Extent(), stage: stage),
+            MercatorViewport(
+                size: CGSize(width: 960, height: 540),
+                extent: MercatorViewport.Extent(destinations: [GeoCoord(-33.87, 151.21), GeoCoord(51.51, -0.13)]),
+                stage: nil
+            )
+        ]
+
+        // Synthetic rings covering continents, antimeridian/polar seams, decimation,
+        // reefs below 0.48 pt and between 0.48 and 2.7 pt, wrapped copies, and degenerate rings.
+        let continent: [GeoCoord] = [
+            GeoCoord(20, 110), GeoCoord(20.05, 110.05), GeoCoord(20.2, 110.2),
+            GeoCoord(35, 110), GeoCoord(35, 130), GeoCoord(20, 130)
+        ]
+        let antimeridianEast: [GeoCoord] = [
+            GeoCoord(10, 175), GeoCoord(10, 179.98), GeoCoord(25, 179.99), GeoCoord(25, 175)
+        ]
+        let antimeridianWest: [GeoCoord] = [
+            GeoCoord(10, -174), GeoCoord(10, -179.99), GeoCoord(25, -179.98), GeoCoord(25, -174)
+        ]
+        let polarSeam: [GeoCoord] = [
+            GeoCoord(72, 120), GeoCoord(89.9, 120), GeoCoord(89.95, 145), GeoCoord(72, 145)
+        ]
+        let tinyReef: [GeoCoord] = [
+            GeoCoord(25.0, 150.0), GeoCoord(25.01, 150.0), GeoCoord(25.01, 150.01), GeoCoord(25.0, 150.01)
+        ]
+        let mediumReef: [GeoCoord] = [
+            GeoCoord(25.0, 155.0), GeoCoord(25.25, 155.0), GeoCoord(25.25, 155.25), GeoCoord(25.0, 155.25)
+        ]
+        let offscreenRing: [GeoCoord] = [
+            GeoCoord(-78, 120), GeoCoord(-75, 120), GeoCoord(-75, 130), GeoCoord(-78, 130)
+        ]
+        let rings: [[GeoCoord]] = [
+            [],
+            [GeoCoord(30, 120)],
+            continent,
+            antimeridianEast,
+            antimeridianWest,
+            polarSeam,
+            tinyReef,
+            mediumReef,
+            offscreenRing
+        ]
+        let boundaries: [[GeoCoord]] = [
+            [],
+            [GeoCoord(20, 120)],
+            [GeoCoord(22, 115), GeoCoord(22.02, 115.02), GeoCoord(28, 122), GeoCoord(31, 125)],
+            tinyReef,
+            [GeoCoord(15, 179.98), GeoCoord(20, 179.99)]
+        ]
+
+        for viewport in viewports {
+            for includeShelf in [true, false] {
+                let actual = try viewport.landPaths(for: rings, size: viewport.size, includeShelf: includeShelf)
+                let expectedFill = referenceGeometry(rings, viewport: viewport, size: viewport.size, closed: true)
+                let expectedCoastline = referenceGeometry(rings, viewport: viewport, size: viewport.size, closed: false, seamFree: true)
+
+                #expect(pathOperations(actual.fill) == pathOperations(expectedFill))
+                #expect(pathOperations(actual.coastline) == pathOperations(expectedCoastline))
+                if includeShelf {
+                    let shelf = try #require(actual.shelf)
+                    let expectedShelf = referenceGeometry(rings, viewport: viewport, size: viewport.size, closed: false, shelf: true, seamFree: true)
+                    #expect(pathOperations(shelf) == pathOperations(expectedShelf))
+                } else {
+                    #expect(actual.shelf == nil)
+                }
+            }
+
+            let actualBoundaries = try viewport.polylinePath(for: boundaries, size: viewport.size)
+            let expectedBoundaries = referenceGeometry(boundaries, viewport: viewport, size: viewport.size, closed: false)
+            #expect(pathOperations(actualBoundaries) == pathOperations(expectedBoundaries))
+        }
+
+        // Verify reef culling and seam-split behavior directly on the standard viewport.
+        let standard = viewports[0]
+        let tinyPaths = try standard.landPaths(for: [tinyReef], size: standard.size, includeShelf: true)
+        #expect(pathOperations(tinyPaths.fill).isEmpty)
+        #expect(pathOperations(try #require(tinyPaths.shelf)).isEmpty)
+        #expect(pathOperations(tinyPaths.coastline).isEmpty)
+
+        let mediumPaths = try standard.landPaths(for: [mediumReef], size: standard.size, includeShelf: true)
+        #expect(!pathOperations(mediumPaths.fill).isEmpty)
+        #expect(pathOperations(try #require(mediumPaths.shelf)).isEmpty)
+        #expect(!pathOperations(mediumPaths.coastline).isEmpty)
+
+        let seamPaths = try standard.landPaths(for: [antimeridianEast], size: standard.size, includeShelf: true)
+        #expect(pathOperations(seamPaths.fill).contains(.close))
+        #expect(!pathOperations(seamPaths.coastline).contains(.close))
+        #expect(pathOperations(seamPaths.coastline).filter {
+            if case .move = $0 { return true }
+            return false
+        }.count >= 2)
+    }
+
+    @Test func landPathsProjectEachVertexOnce() throws {
+        let size = CGSize(width: 1280, height: 820)
+        let viewport = MercatorViewport(size: size, extent: MercatorViewport.Extent(), stage: .spatial(for: size))
+        let rings: [[GeoCoord]] = [
+            [GeoCoord(20, 110), GeoCoord(35, 110), GeoCoord(35, 130), GeoCoord(20, 130)],
+            [GeoCoord(10, 175), GeoCoord(10, 179.98), GeoCoord(25, 179.99), GeoCoord(25, 175)],
+            [GeoCoord(25.0, 155.0), GeoCoord(25.25, 155.0), GeoCoord(25.25, 155.25), GeoCoord(25.0, 155.25)],
+            [GeoCoord(30, 120)] // Single-vertex ring is skipped without projecting.
+        ]
+        let expectedProjections = rings.filter { $0.count > 1 }.reduce(0) { $0 + $1.count }
+
+        for includeShelf in [true, false] {
+            var projectionCount = 0
+            let paths = try viewport.landPaths(for: rings, size: size, includeShelf: includeShelf) { coord in
+                projectionCount += 1
+                return viewport.project(latitude: coord.lat, unwrappedLongitude: coord.lon)
+            }
+            #expect(projectionCount == expectedProjections)
+            #expect(!pathOperations(paths.fill).isEmpty)
+            #expect(!pathOperations(paths.coastline).isEmpty)
+            #expect((paths.shelf != nil) == includeShelf)
+        }
+
+        var boundaryProjections = 0
+        let boundaryLines: [[GeoCoord]] = [
+            [GeoCoord(22, 115), GeoCoord(28, 122), GeoCoord(31, 125)],
+            [GeoCoord(10, 100)]
+        ]
+        let boundaryPath = try viewport.polylinePath(for: boundaryLines, size: size) { coord in
+            boundaryProjections += 1
+            return viewport.project(latitude: coord.lat, unwrappedLongitude: coord.lon)
+        }
+        #expect(boundaryProjections == 3)
+        #expect(!pathOperations(boundaryPath).isEmpty)
     }
 }

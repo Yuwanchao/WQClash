@@ -92,18 +92,12 @@ struct HostFlowGroupTests {
 
     @Test func sortAppliesAllFourTieBreakersInOrder() {
         let flows = [
-            // Tier 1: quantized speed (>= 4096 ? Int64(speed / 2048) : 0)
-            // q = 3 (6144 / 2048 = 3)
             Flow(id: "q3", host: "z-fast.example", process: "p", rule: "r", chain: "DIRECT", speed: 6144, udp: false, totalBytes: 1),
-            // q = 2 (both 4096 and 6143 quantize to 2; higher totalBytes wins)
             Flow(id: "q2-low-bytes", host: "a-mid.example", process: "p", rule: "r", chain: "DIRECT", speed: 6143, udp: false, totalBytes: 100),
             Flow(id: "q2-high-bytes", host: "b-mid.example", process: "p", rule: "r", chain: "DIRECT", speed: 4096, udp: false, totalBytes: 500),
-            // Tier 2: speed > 64 beats speed <= 64 when quantized speed is 0 (speed < 4096)
             Flow(id: "active-small", host: "z-active.example", process: "p", rule: "r", chain: "DIRECT", speed: 65, udp: false, totalBytes: 10),
             Flow(id: "idle-huge", host: "a-idle.example", process: "p", rule: "r", chain: "DIRECT", speed: 64, udp: false, totalBytes: 999_999),
-            // Tier 3: totalBytes descending when both q == 0 and speed > 64
             Flow(id: "active-bytes-high", host: "m-active.example", process: "p", rule: "r", chain: "DIRECT", speed: 120, udp: false, totalBytes: 5_000),
-            // Tier 4: id ascending when quantized speed, active flag, and totalBytes all tie
             Flow(id: "tie-b", host: "Beta.Tie.example", process: "p", rule: "r", chain: "DIRECT", speed: 10, udp: false, totalBytes: 50),
             Flow(id: "tie-a", host: "Alpha.Tie.example", process: "p", rule: "r", chain: "DIRECT", speed: 20, udp: false, totalBytes: 50)
         ]
