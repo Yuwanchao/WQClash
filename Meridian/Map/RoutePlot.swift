@@ -301,10 +301,19 @@ extension FlightPath {
     }
 }
 
-struct FlightStrokes: View {
+struct FlightStrokes: View, Equatable {
     let plot: RoutePlot
+    let plotRevision: UInt64
     let hoveredID: String?
     let dark: Bool
+
+    nonisolated var renderKey: FlightStrokesKey {
+        FlightStrokesKey(plotRevision: plotRevision, hoveredID: hoveredID, dark: dark)
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.renderKey == rhs.renderKey
+    }
 
     var body: some View {
         Canvas { context, _ in

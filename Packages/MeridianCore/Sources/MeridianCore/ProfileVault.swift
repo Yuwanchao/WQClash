@@ -74,37 +74,100 @@ public struct ProfileRefreshResult: Sendable {
 }
 
 public actor ProfileVault {
-    private struct Saved: Codable {
+    private struct Metadata: Codable {
+        static let currentFormatVersion = 2
+
+        var formatVersion: Int
         var record: ProfileRecord
-        var yaml: String
-        var overrides: String
         var subscriptionURL: String?
         var selections: [String: String]
         var selectedMode: RouteMode?
-        var content: ProfileContent { ProfileContent(yaml:yaml, overrides:overrides) }
+        var legacyYAML: String?
+        var legacyOverrides: String?
+
+        var isLegacy: Bool { formatVersion < Self.currentFormatVersion }
 
         enum CodingKeys: String, CodingKey {
-            case record, yaml, overrides, subscriptionURL, selections, selectedMode
+            case formatVersion, record, subscriptionURL, selections, selectedMode
+            case yaml, overrides
         }
 
-        init(record: ProfileRecord, yaml: String, overrides: String, subscriptionURL: String?,
+        init(record: ProfileRecord, subscriptionURL: String?,
              selections: [String: String] = [:], selectedMode: RouteMode? = nil) {
+            self.formatVersion = Self.currentFormatVersion
             self.record = record
-            self.yaml = yaml
-            self.overrides = overrides
             self.subscriptionURL = subscriptionURL
             self.selections = selections
             self.selectedMode = selectedMode
+            self.legacyYAML = nil
+            self.legacyOverrides = nil
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            let version = try c.decodeIfPresent(Int.self, forKey: .formatVersion) ?? 1
+            guard version == 1 || version == Self.currentFormatVersion else {
+                throw MeridianError.fileAccess
+            }
+            formatVersion = version
             record = try c.decode(ProfileRecord.self, forKey: .record)
-            yaml = try c.decode(String.self, forKey: .yaml)
-            overrides = try c.decode(String.self, forKey: .overrides)
             subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL)
             selections = try c.decodeIfPresent([String: String].self, forKey: .selections) ?? [:]
             selectedMode = try c.decodeIfPresent(RouteMode.self, forKey: .selectedMode)
+            if version == 1 {
+                legacyYAML = try c.decode(String.self, forKey: .yaml)
+                legacyOverrides = try c.decode(String.self, forKey: .overrides)
+            } else {
+                legacyYAML = nil
+                legacyOverrides = nil
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(Self.currentFormatVersion, forKey: .formatVersion)
+            try c.encode(record, forKey: .record)
+            try c.encodeIfPresent(subscriptionURL, forKey: .subscriptionURL)
+            try c.encode(selections, forKey: .selections)
+            try c.encodeIfPresent(selectedMode, forKey: .selectedMode)
+        }
+    }
+
+    private struct Saved {
+        var metadata: Metadata
+        var yaml: String
+        var overrides: String
+
+        var record: ProfileRecord {
+            get { metadata.record }
+            set { metadata.record = newValue }
+        }
+        var subscriptionURL: String? {
+            get { metadata.subscriptionURL }
+            set { metadata.subscriptionURL = newValue }
+        }
+        var selections: [String: String] {
+            get { metadata.selections }
+            set { metadata.selections = newValue }
+        }
+        var selectedMode: RouteMode? {
+            get { metadata.selectedMode }
+            set { metadata.selectedMode = newValue }
+        }
+        var content: ProfileContent { ProfileContent(yaml: yaml, overrides: overrides) }
+
+        init(metadata: Metadata, yaml: String, overrides: String) {
+            self.metadata = metadata
+            self.yaml = yaml
+            self.overrides = overrides
+        }
+
+        init(record: ProfileRecord, yaml: String, overrides: String, subscriptionURL: String?,
+             selections: [String: String] = [:], selectedMode: RouteMode? = nil) {
+            self.metadata = Metadata(record: record, subscriptionURL: subscriptionURL,
+                                     selections: selections, selectedMode: selectedMode)
+            self.yaml = yaml
+            self.overrides = overrides
         }
     }
 
@@ -125,19 +188,69 @@ public actor ProfileVault {
     }
 
     private func file(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString+".json") }
+    private func yamlFile(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString+".yaml") }
+    private func overridesFile(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString+".overrides.yaml") }
 
-    private func read(_ id: UUID) throws -> Saved {
-        let data = try PrivateFiles.read(file(id),limit:ConfigBuilder.maximumBytes*12+32768)
-        var saved = try JSONDecoder().decode(Saved.self,from:data)
-        guard saved.record.id == id else { throw MeridianError.fileAccess }
-        saved.record.needsLink = saved.record.remote &&
-            (try? SecureSubscriptionSource.parse(saved.subscriptionURL ?? "")) == nil
-        return saved
+    private func readMetadata(_ id: UUID) throws -> Metadata {
+        let data = try PrivateFiles.read(file(id), limit: ConfigBuilder.maximumBytes * 12 + 32768)
+        var meta = try JSONDecoder().decode(Metadata.self, from: data)
+        guard meta.record.id == id else { throw MeridianError.fileAccess }
+        meta.record.needsLink = meta.record.remote &&
+            (try? SecureSubscriptionSource.parse(meta.subscriptionURL ?? "")) == nil
+        return meta
     }
 
-    private func save(_ item: Saved) throws {
-        let bytes = try JSONEncoder().encode(item)
-        try PrivateFiles.write(bytes,to:file(item.record.id))
+    private func read(_ id: UUID) throws -> Saved {
+        let meta = try readMetadata(id)
+        if meta.isLegacy {
+            guard let yaml = meta.legacyYAML, let overrides = meta.legacyOverrides else {
+                throw MeridianError.fileAccess
+            }
+            return Saved(metadata: meta, yaml: yaml, overrides: overrides)
+        }
+        let yamlData = try PrivateFiles.read(yamlFile(id), limit: ConfigBuilder.maximumBytes)
+        guard let yaml = String(data: yamlData, encoding: .utf8) else { throw MeridianError.invalidYAML }
+        let overrides: String
+        if let overridesData = try PrivateFiles.readOptional(overridesFile(id), limit: ConfigBuilder.maximumBytes) {
+            guard let text = String(data: overridesData, encoding: .utf8) else { throw MeridianError.invalidYAML }
+            overrides = text
+        } else {
+            overrides = ""
+        }
+        return Saved(metadata: meta, yaml: yaml, overrides: overrides)
+    }
+
+    private func saveMetadata(_ metadata: Metadata) throws {
+        var next = metadata
+        next.formatVersion = Metadata.currentFormatVersion
+        next.legacyYAML = nil
+        next.legacyOverrides = nil
+        let bytes = try JSONEncoder().encode(next)
+        try PrivateFiles.write(bytes, to: file(next.record.id))
+    }
+
+    private func save(_ item: Saved, writeYAML: Bool, writeOverrides: Bool, isNew: Bool = false) throws {
+        let id = item.record.id
+        let shouldWriteYAML = writeYAML || item.metadata.isLegacy
+        let shouldWriteOverrides = writeOverrides || item.metadata.isLegacy
+        if shouldWriteYAML {
+            try PrivateFiles.write(Data(item.yaml.utf8), to: yamlFile(id))
+        }
+        if shouldWriteOverrides && !item.overrides.isEmpty {
+            try PrivateFiles.write(Data(item.overrides.utf8), to: overridesFile(id))
+        }
+        do {
+            try saveMetadata(item.metadata)
+        } catch {
+            if isNew {
+                try? PrivateFiles.removeIfExists(yamlFile(id))
+                try? PrivateFiles.removeIfExists(overridesFile(id))
+            }
+            throw error
+        }
+        if shouldWriteOverrides && item.overrides.isEmpty {
+            try PrivateFiles.removeIfExists(overridesFile(id))
+        }
     }
 
     public func list() throws -> [ProfileRecord] {
@@ -148,7 +261,7 @@ public actor ProfileVault {
         return try urls.compactMap { url -> ProfileRecord? in
             guard url.pathExtension == "json",
                   let id = UUID(uuidString:url.deletingPathExtension().lastPathComponent) else { return nil }
-            return try read(id).record
+            return try readMetadata(id).record
         }.sorted { $0.updated > $1.updated }
     }
 
@@ -164,10 +277,18 @@ public actor ProfileVault {
 
     public func saveSelectionState(selections: [String: String]? = nil, mode: RouteMode? = nil, for id: UUID) throws {
         guard !writing.contains(id) else { return }
-        var item = try read(id)
-        if let selections { item.selections = selections }
-        if let mode { item.selectedMode = mode }
-        try save(item)
+        var meta = try readMetadata(id)
+        if let selections { meta.selections = selections }
+        if let mode { meta.selectedMode = mode }
+        if meta.isLegacy {
+            guard let yaml = meta.legacyYAML, let overrides = meta.legacyOverrides else {
+                throw MeridianError.fileAccess
+            }
+            try save(Saved(metadata: meta, yaml: yaml, overrides: overrides),
+                     writeYAML: true, writeOverrides: true)
+        } else {
+            try saveMetadata(meta)
+        }
     }
 
     /// Match the real executable before the new profile/overlay can replace the last good copy.
@@ -206,7 +327,7 @@ public actor ProfileVault {
         record.updateQuota(document.info)
         let item = try await validate(Saved(record:record, yaml:document.yaml, overrides:"",
                                             subscriptionURL:url?.absoluteString))
-        try save(item)
+        try save(item, writeYAML: true, writeOverrides: false, isNew: true)
         return item.record
     }
 
@@ -238,6 +359,7 @@ public actor ProfileVault {
         guard writing.insert(id).inserted else { throw MeridianError.staleSelection }
         defer { writing.remove(id) }
         var item = try read(id)
+        var updatedYAML = false
         if let address {
             let sanitized = SecureSubscriptionSource.sanitizeUserInput(address)
             let url = try SecureSubscriptionSource.parse(sanitized.address)
@@ -246,6 +368,7 @@ public actor ProfileVault {
             item.subscriptionURL = url.absoluteString
             item.yaml = fresh.yaml
             item.record.updateQuota(fresh.info)
+            updatedYAML = true
         } else if item.record.remote {
             guard let link = item.subscriptionURL else { throw MeridianError.missingSubscriptionLink }
             let url = try SecureSubscriptionSource.parse(link)
@@ -253,9 +376,11 @@ public actor ProfileVault {
             item.subscriptionURL = url.absoluteString
             item.yaml = fresh.yaml
             item.record.updateQuota(fresh.info)
+            updatedYAML = true
         }
         item.record.updated = .now
-        try save(try await validate(item))
+        let validated = try await validate(item)
+        try save(validated, writeYAML: updatedYAML, writeOverrides: false)
     }
 
     public func refreshAll(_ ids: [UUID], maxConcurrency: Int = 4) async -> ProfileRefreshResult {
@@ -332,13 +457,19 @@ public actor ProfileVault {
         defer { writing.remove(id) }
         var item = try read(id)
         item.overrides = text
-        try save(try await validate(item))
+        let validated = try await validate(item)
+        try save(validated, writeYAML: false, writeOverrides: true)
     }
 
     public func delete(_ id: UUID) throws {
         guard !writing.contains(id) else { throw MeridianError.staleSelection }
-        _ = try read(id)
-        do { try FileManager.default.removeItem(at:file(id)) }
-        catch { throw MeridianError.fileAccess }
+        _ = try readMetadata(id)
+        do {
+            try FileManager.default.removeItem(at: file(id))
+            try PrivateFiles.removeIfExists(yamlFile(id))
+            try PrivateFiles.removeIfExists(overridesFile(id))
+        } catch {
+            throw MeridianError.fileAccess
+        }
     }
 }

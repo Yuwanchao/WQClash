@@ -7,15 +7,60 @@ if [[ $# -lt 1 ]]; then
   exit 2
 fi
 
+SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'
+BUILD_RE='^[0-9]+$'
+
 clean_ver="${1#v}"
+if [[ "${clean_ver}" == *$'\n'* || "${clean_ver}" == *$'\r'* || ! "${clean_ver}" =~ ${SEMVER_RE} ]]; then
+  echo "Error: Invalid release version '${1}'. Expected semantic version (e.g., 1.6.3 or v1.6.3)." >&2
+  exit 1
+fi
+
 tag="v${clean_ver}"
+if [[ "${tag}" == *$'\n'* || "${tag}" == *$'\r'* || ! "${tag}" =~ ${TAG_RE} ]]; then
+  echo "Error: Invalid release tag '${tag}'." >&2
+  exit 1
+fi
+
 notes="${2:-}"
 
-cur_build=$(awk -F'=' '/^CURRENT_PROJECT_VERSION/ {gsub(/[[:space:]]/, "", $2); print $2}' Build.xcconfig)
-next_build=$((cur_build + 1))
+cur_build=$(awk -F'=' '/^CURRENT_PROJECT_VERSION[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2}' Build.xcconfig)
+if [[ "${cur_build}" == *$'\n'* || "${cur_build}" == *$'\r'* || ! "${cur_build}" =~ ${BUILD_RE} ]]; then
+  echo "Error: Invalid or missing CURRENT_PROJECT_VERSION in Build.xcconfig: '${cur_build}'." >&2
+  exit 1
+fi
+next_build=$((10#${cur_build} + 1))
 
-sed -i '' "s/^MARKETING_VERSION = .*/MARKETING_VERSION = ${clean_ver}/" Build.xcconfig
-sed -i '' "s/^CURRENT_PROJECT_VERSION = .*/CURRENT_PROJECT_VERSION = ${next_build}/" Build.xcconfig
+CLEAN_VER="${clean_ver}" NEXT_BUILD="${next_build}" python3 - <<'PY'
+import os
+from pathlib import Path
+
+path = Path("Build.xcconfig")
+clean_ver = os.environ["CLEAN_VER"]
+next_build = os.environ["NEXT_BUILD"]
+
+lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+found_ver = False
+found_build = False
+updated = []
+for line in lines:
+    if line.startswith("MARKETING_VERSION = "):
+        ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        updated.append(f"MARKETING_VERSION = {clean_ver}{ending}")
+        found_ver = True
+    elif line.startswith("CURRENT_PROJECT_VERSION = "):
+        ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        updated.append(f"CURRENT_PROJECT_VERSION = {next_build}{ending}")
+        found_build = True
+    else:
+        updated.append(line)
+
+if not found_ver or not found_build:
+    raise SystemExit("Error: Build.xcconfig is missing MARKETING_VERSION or CURRENT_PROJECT_VERSION")
+
+path.write_text("".join(updated), encoding="utf-8")
+PY
 
 ./Scripts/test.sh arm64
 ./Scripts/build.sh Release

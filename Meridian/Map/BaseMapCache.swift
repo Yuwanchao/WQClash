@@ -56,20 +56,21 @@ private struct Geometry: Decodable {
         }
     }
 
-    static func load(_ name: String) throws -> [[Vertex]] {
+    static func load(_ name: String) throws -> [[GeoCoord]] {
         guard let url = Bundle.main.url(forResource: name, withExtension: "geojson") else {
             throw CocoaError(.fileNoSuchFile)
         }
         return try JSONDecoder().decode(Collection.self, from: Data(contentsOf: url, options: .mappedIfSafe))
             .features.flatMap(\.geometry.paths)
+            .map { $0.map { GeoCoord($0.latitude, $0.longitude) } }
     }
 }
 
 /// Cache by projected bounds, appearance and size, independent of live telemetry.
 actor BaseMapCache {
     static let shared = BaseMapCache()
-    private var land: [[Geometry.Vertex]] = []
-    private var boundaries: [[Geometry.Vertex]] = []
+    private var land: [[GeoCoord]] = []
+    private var boundaries: [[GeoCoord]] = []
     private var images: [(MapKey, CGImage)] = []
 
     func image(for key: MapKey) throws -> CGImage {
@@ -216,59 +217,6 @@ private struct ChartRenderer {
         }
     }
 
-    private func isMapSeam(_ a: Geometry.Vertex, _ b: Geometry.Vertex) -> Bool {
-        (abs(a.longitude) > 179.96 && abs(b.longitude) > 179.96 && a.longitude * b.longitude > 0) ||
-        (abs(a.latitude) > 89.8 && abs(b.latitude) > 89.8)
-    }
-
-    private func geometry(_ lines: [[Geometry.Vertex]], closed: Bool, shelf: Bool = false, seamFree: Bool = false) throws -> CGPath {
-        let result = CGMutablePath()
-        let bounds = CGRect(origin: .zero, size: key.size).insetBy(dx: -9, dy: -9)
-        let circumference = .pi * 2 * viewport.scale
-        for (i, line) in lines.enumerated() where line.count > 1 {
-            if i.isMultiple(of: 32) { try Task.checkCancellation() }
-            let points = line.map { viewport.project(latitude: $0.latitude, unwrappedLongitude: $0.longitude) }
-            var rect = CGRect.null
-            for p in points { rect = rect.union(CGRect(x: p.x,y: p.y,width: 0.001,height: 0.001)) }
-            guard rect.minY < bounds.maxY && rect.maxY > bounds.minY else { continue }
-            // Let small reefs keep their own fine outline without magnifying them
-            // into disconnected 13 pt circles when drawing the continental shelf.
-            if (closed || seamFree), max(rect.width, rect.height) < (shelf ? 2.7 : 0.48) { continue }
-            let start = Int(ceil((bounds.minX - rect.maxX)/circumference))
-            let end = Int(floor((bounds.maxX - rect.minX)/circumference))
-            if end < start { continue }
-            // The data includes both east and west halves of the antimeridian.
-            for copy in start...end {
-                let dx = Double(copy) * circumference
-                let path = CGMutablePath()
-                var previous = points[0]
-                var prevVertex = line[0]
-                path.move(to: previous)
-                for index in 1..<points.count {
-                    let p = points[index]
-                    let v = line[index]
-                    if seamFree && isMapSeam(prevVertex, v) {
-                        path.move(to: p)
-                        previous = p
-                        prevVertex = v
-                        continue
-                    }
-                    if index + 1 < points.count && abs(p.x-previous.x) + abs(p.y-previous.y) < (shelf ? 1.7 : 0.55) { continue }
-                    path.addLine(to: p)
-                    previous = p
-                    prevVertex = v
-                }
-                if closed {
-                    path.closeSubpath()
-                } else if seamFree, let firstV = line.first, let firstP = points.first, !isMapSeam(prevVertex, firstV) {
-                    path.addLine(to: firstP)
-                }
-                result.addPath(path, transform: CGAffineTransform(translationX: dx, y: 0))
-            }
-        }
-        return result
-    }
-
     private func stipple() {
         let stride: CGFloat = dots ? 5 : 5.5
         let r: CGFloat = dots ? 1.05 : 0.68
@@ -299,7 +247,7 @@ private struct ChartRenderer {
         context.strokePath()
     }
 
-    func draw(land: [[Geometry.Vertex]], boundaries: [[Geometry.Vertex]]) throws -> CGImage {
+    func draw(land: [[GeoCoord]], boundaries: [[GeoCoord]]) throws -> CGImage {
         let sea = dark
             ? [color(0x09101D), color(0x0D1729), color(0x131A2D), color(0x1A1A2B)]
             : [color(0xC5D8EC), color(0xD9E5F1), color(0xEAE2E4), color(0xF1DDD2)]
@@ -319,10 +267,9 @@ private struct ChartRenderer {
                 radius: max(width * 0.45, 440)
             )
         }
-        let landPath = try geometry(land, closed: true)
-        grid(avoiding: landPath)
-        if !dots {
-            let shelf = try geometry(land, closed: false, shelf: true, seamFree: true)
+        let landPaths = try viewport.landPaths(for: land, size: key.size, includeShelf: !dots)
+        grid(avoiding: landPaths.fill)
+        if let shelf = landPaths.shelf {
             context.saveGState()
             context.setShouldAntialias(true)
             stroke(shelf, width: 14, ink: color(dark ? 0x488ADF : 0x5682AA, dark ? 0.075 : 0.10))
@@ -331,7 +278,7 @@ private struct ChartRenderer {
         }
         try Task.checkCancellation()
         context.saveGState()
-        context.addPath(landPath)
+        context.addPath(landPaths.fill)
         context.clip(using: .evenOdd)
         if !dots {
             let colors = dark
@@ -342,14 +289,13 @@ private struct ChartRenderer {
         stipple()
         context.setLineDash(phase: 0, lengths: [2.5, 3.2])
         stroke(
-            try geometry(boundaries, closed: false),
+            try viewport.polylinePath(for: boundaries, size: key.size),
             width: 0.7,
             ink: color(dark ? 0x9AB8D8 : 0x526E8A, dark ? 0.14 : 0.15)
         )
         context.restoreGState()
-        let coastline = try geometry(land, closed: false, seamFree: true)
         stroke(
-            coastline,
+            landPaths.coastline,
             width: dots ? 0.85 : 1.0,
             ink: color(dark ? 0x82B0E4 : 0x4E7298, dots ? 0.28 : (dark ? 0.36 : 0.34))
         )

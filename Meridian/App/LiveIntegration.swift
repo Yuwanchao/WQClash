@@ -170,6 +170,7 @@ extension AppStore {
         demoTimer?.cancel()
         nodeSearch.reset()
         disconnectStreams()
+        await exitCache.flush()
         session = nil
         hoveredID = nil
         ripple = nil
@@ -209,6 +210,7 @@ extension AppStore {
             demoTimer?.cancel()
             nodeSearch.reset()
             disconnectStreams()
+            await exitCache.flush()
             session = nil
             hoveredID = nil
             ripple = nil

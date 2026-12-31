@@ -195,13 +195,23 @@ public struct FlightNode: Identifiable, Equatable, Sendable {
         self.quality = quality
     }
 
+    init(name: String, transport: String, latency: Int?, metadata: NodeGeography.Metadata, quality: Quality = .init()) {
+        self.id = name
+        self.name = name
+        self.short = metadata.short
+        self.listedRegion = metadata.listedRegion
+        self.sample = nil
+        self.estimatedPlace = metadata.isInformational ? nil : metadata.estimatedPlace
+        self.displayTitle = metadata.displayTitle
+        self.isInformational = metadata.isInformational
+        self.rateMultiplier = metadata.rateMultiplier
+        self.transport = transport
+        self.latency = latency
+        self.quality = quality
+    }
+
     public static func live(_ name: String, type: String, latency: Int?) -> Self {
-        let informational = NodeGeography.isInformational(name)
-        let estimate = informational ? nil : NodeGeography.estimate(name:name,type:type)
-        let region = estimate?.region ?? (type.lowercased() == "direct" ? .local : .other)
-        let display = NodeGeography.clean(name, region:region)
-        return Self(id:name, name:name, short:display, region:region,
-                    location:nil, transport:type, latency:latency, place:estimate)
+        Self(name: name, transport: type, latency: latency, metadata: NodeGeography.classify(name: name, type: type))
     }
 
     public static func best(in nodes: [Self], region: Region) -> Self? {
@@ -436,6 +446,72 @@ public struct Flow: Identifiable, Sendable, Equatable {
             .trimmingCharacters(in: CharacterSet(charactersIn: " -|·•/｜"))
         let cleaned = NodeGeography.displayTitle(collapsed)
         return cleaned.isEmpty ? text : cleaned
+    }
+}
+
+public struct HostFlowGroup: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let host: String
+    public let chain: String
+    public let processSummary: String
+    public let count: Int
+    public let speed: Double
+    public let totalBytes: Int64
+
+    public init(
+        id: String,
+        host: String,
+        chain: String,
+        processSummary: String,
+        count: Int,
+        speed: Double,
+        totalBytes: Int64
+    ) {
+        self.id = id
+        self.host = host
+        self.chain = chain
+        self.processSummary = processSummary
+        self.count = count
+        self.speed = speed
+        self.totalBytes = totalBytes
+    }
+
+    public static func aggregate(_ links: [Flow]) -> [HostFlowGroup] {
+        var buckets: [String: (host: String, chain: String, process: String, count: Int, speed: Double, bytes: Int64)] = [:]
+        for item in links {
+            let key = item.host.lowercased()
+            if var existing = buckets[key] {
+                if item.speed > existing.speed {
+                    existing.chain = item.displayChain
+                    existing.process = item.process
+                }
+                existing.count += 1
+                existing.speed += item.speed
+                existing.bytes += item.totalBytes
+                buckets[key] = existing
+            } else {
+                buckets[key] = (item.host, item.displayChain, item.process, 1, item.speed, item.totalBytes)
+            }
+        }
+        let items = buckets.map { key, v in
+            HostFlowGroup(
+                id: key,
+                host: v.host,
+                chain: v.chain,
+                processSummary: v.process,
+                count: v.count,
+                speed: v.speed,
+                totalBytes: v.bytes
+            )
+        }
+        return items.sorted { a, b in
+            let qa = a.speed >= 4096 ? Int64(a.speed / 2048) : 0
+            let qb = b.speed >= 4096 ? Int64(b.speed / 2048) : 0
+            if qa != qb { return qa > qb }
+            if (a.speed > 64) != (b.speed > 64) { return a.speed > 64 }
+            if a.totalBytes != b.totalBytes { return a.totalBytes > b.totalBytes }
+            return a.id < b.id
+        }
     }
 }
 
