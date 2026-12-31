@@ -374,7 +374,7 @@ public enum PortInspector {
         let buffer = OSAllocatedUnfairLock(initialState: Data())
         let readDone = DispatchSemaphore(value: 0)
         let handle = pipe.fileHandleForReading
-        DispatchQueue.global(qos: .utility).async {
+        Thread.detachNewThread {
             while true {
                 let chunk = (try? handle.read(upToCount: 65_536)) ?? nil
                 guard let chunk, !chunk.isEmpty else { break }

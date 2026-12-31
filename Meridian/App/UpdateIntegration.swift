@@ -355,9 +355,8 @@ struct UpdateReadyCapsule: View {
             )
             .accessibilityIdentifier("update.readyCapsule")
             .help("新版本已在后台静默下载并通过 Ed25519 数字签名校验，点击查看更新详情并重启切换")
-            .popover(isPresented: $store.showUpdatePopover, arrowEdge: .bottom) {
+            .meridianPopover(isPresented: $store.showUpdatePopover, arrowEdge: .bottom, scheme: store.theme.scheme) {
                 UpdateReadyPopover(store: store, staged: staged)
-                    .preferredColorScheme(store.theme.scheme)
             }
         }
     }

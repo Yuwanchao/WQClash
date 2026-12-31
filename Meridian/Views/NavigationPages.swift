@@ -156,7 +156,7 @@ struct NodesPage: View {
                                 .background {
                                     if isSelected {
                                         Capsule()
-                                            .fill(dark ? Color.white.opacity(0.15) : Color.white)
+                                            .fill(MeridianSurfaceFill.activePill(dark: dark))
                                             .shadow(color: .black.opacity(dark ? 0.24 : 0.07), radius: 2.5, y: 1)
                                     }
                                 }
@@ -321,12 +321,14 @@ struct ConnectionsPage: View {
                 Spacer()
                 Text(filter.isEmpty ? "\(list.count) 条活跃" : "符合条件 \(list.count) / \(store.telemetry.links.count)")
                     .font(.telemetry(12)).foregroundStyle(P.inkSecondary)
+                    .fixedMetricSlot(width: TelemetryLayout.connectionCounterWidth)
                 if !list.isEmpty {
                     Button(filter.isEmpty ? "断开全部" : "断开筛选 (\(list.count))") {
                         store.closeAllFlows(filter.isEmpty ? nil : list)
                     }
                     .buttonStyle(OutlineAction(tone: .rose, height: 28))
                     .accessibilityIdentifier("connections.closeAll")
+                    .fixedMetricSlot(width: TelemetryLayout.connectionActionWidth)
                 }
             }
             Table(list) {

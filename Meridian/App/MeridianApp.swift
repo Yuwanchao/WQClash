@@ -33,6 +33,7 @@ struct MeridianApp: App {
                 .frame(minWidth: 940, minHeight: 680 - delegate.store.titlebarInset)
                 .ignoresSafeArea()
                 .preferredColorScheme(delegate.store.theme.scheme)
+                .environment(\.meridianThemeScheme, delegate.store.theme.scheme)
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
@@ -96,6 +97,7 @@ struct MeridianApp: App {
         MenuBarExtra {
             MenuExtra(store: delegate.store)
                 .preferredColorScheme(delegate.store.theme.scheme)
+                .environment(\.meridianThemeScheme, delegate.store.theme.scheme)
         } label: {
             let warning = delegate.store.proxyWarning
             Image(systemName: warning == nil ? "globe.asia.australia" : "exclamationmark.triangle.fill")
@@ -355,6 +357,7 @@ struct Workspace: View {
             .visualBase()
             .background(Atmosphere().ignoresSafeArea())
             .preferredColorScheme(store.theme.scheme)
+            .environment(\.meridianThemeScheme, store.theme.scheme)
         }
         .alert("WQClash", isPresented: Binding(get: { store.issue != nil && store.sheet == nil },
                                               set: { if !$0 { store.issue = nil } })) {
@@ -538,9 +541,8 @@ private struct NavigationDock: View {
             .help("设置 · 切换演示数据、真实内核和主题 ⌘,")
             .accessibilityLabel("设置")
             .accessibilityIdentifier("preferences")
-            .popover(isPresented: Binding(get: { store.showQuick }, set: { store.showQuick = $0 }), arrowEdge: .trailing) {
+            .meridianPopover(isPresented: Binding(get: { store.showQuick }, set: { store.showQuick = $0 }), arrowEdge: .trailing, scheme: store.theme.scheme) {
                 MenuExtra(store: store)
-                    .preferredColorScheme(store.theme.scheme)
             }
         }
         .padding(.vertical, 10)
@@ -621,7 +623,7 @@ private struct TopRightSpatialCapsule: View {
                 .buttonStyle(SoftPress())
                 .focusEffectDisabled()
                 .disabled(store.switching || store.busy || (!store.proxyEnabled && !store.demo))
-                .popover(isPresented: $showModeMenu, arrowEdge: .bottom) {
+                .meridianPopover(isPresented: $showModeMenu, arrowEdge: .bottom, scheme: store.theme.scheme) {
                     VStack(spacing: 2) {
                         ForEach(RouteMode.allCases, id: \.self) { item in
                             GhostRow(title: modeTitle(item), selected: store.mode == item) {

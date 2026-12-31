@@ -266,7 +266,7 @@ struct JewelTelemetryCapsule: View {
         let hasHighBurst = (topChallenger?.speed ?? 0) >= 256 * 1024
         let hasMissing = slotNames.contains { byApp[$0] == nil }
 
-        let minInterval: TimeInterval = hasHighBurst ? 1.8 : (hasMissing ? 2.4 : 4.5)
+        let minInterval: TimeInterval = hasHighBurst ? 1.8 : (hasMissing ? 2.4 : TelemetryLayout.slotHysteresisInterval)
         guard elapsed >= minInterval else { return }
 
         // Keep existing survivors in their exact relative slot positions so pills never play musical chairs.
@@ -506,12 +506,11 @@ struct JewelTelemetryCapsule: View {
             help: "点击展开 10m/30m/1h 吞吐波形与活跃域名流向"
         )
         .accessibilityIdentifier("overview.telemetryCapsule")
-        .popover(isPresented: $expanded, arrowEdge: .top) {
+        .meridianPopover(isPresented: $expanded, arrowEdge: .top, scheme: store.theme.scheme) {
             TelemetryDetailPopover(store: store) {
                 expanded = false
                 store.navigate(.connections)
             }
-            .preferredColorScheme(store.theme.scheme)
         }
     }
 }
@@ -719,7 +718,7 @@ struct FlowCard: View {
                                     Text(flow.speed < 32 && flow.totalBytes > 0 ? UnitText.volume(flow.totalBytes) : UnitText.compact(flow.speed))
                                         .font(.telemetry(11.6, flow.speed < 32 ? .medium : .semibold))
                                         .foregroundStyle(flow.speed < 1024 ? P.inkSecondary : P.inkPrimary)
-                                        .fixedSize()
+                                        .lineLimit(1)
                                     Capsule()
                                         .fill(P.recessed)
                                         .frame(width: 44, height: 2.6)
@@ -729,6 +728,7 @@ struct FlowCard: View {
                                                 .frame(width: 44 * (flow.speed >= 32 ? ratio : 0.14))
                                         }
                                 }
+                                .fixedMetricSlot(width: TelemetryLayout.flowSpeedColumnWidth)
                             }
                             .lineLimit(1)
                             .padding(.horizontal, 6)

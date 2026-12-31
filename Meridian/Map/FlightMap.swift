@@ -175,10 +175,10 @@ private struct InteractiveFlights: View {
                 else if !pin.isActive && !pin.route.node.isInformational { select(pin.route.node) }
             }
         }
-        .popover(isPresented: Binding(get: { interactive && group != nil }, set: { if !$0 { pickingMembers = nil } }),
-                 attachmentAnchor: .point(.init(x:(group?.position.x ?? 0)/max(1,size.width),
-                                                y:(group?.position.y ?? 0)/max(1,size.height))),
-                 arrowEdge:.bottom) {
+        .meridianPopover(isPresented: Binding(get: { interactive && group != nil }, set: { if !$0 { pickingMembers = nil } }),
+                         attachmentAnchor: .point(.init(x:(group?.position.x ?? 0)/max(1,size.width),
+                                                        y:(group?.position.y ?? 0)/max(1,size.height))),
+                         arrowEdge:.bottom) {
             if let group {
                 let label = group.members.allSatisfy { $0.mapLabel == group.route.node.mapLabel }
                     ? group.route.node.mapLabel : group.route.node.region.label
@@ -226,7 +226,7 @@ private struct EdgeButton: View {
         }
         .buttonStyle(SoftPress()).focusEffectDisabled().help("查看当前视野外的线路")
         .accessibilityIdentifier("map.edge." + edge.id.rawValue)
-        .popover(isPresented:$show) {
+        .meridianPopover(isPresented:$show) {
             RouteList(title:edge.title, members:edge.members, pool:pool, selectedID:selectedID) { node in
                 show = false
                 select(node)

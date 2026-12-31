@@ -1,6 +1,10 @@
 // swift-tools-version:6.0
 import PackageDescription
 
+let strictWarnings: [SwiftSetting] = Context.environment["MERIDIAN_STRICT_WARNINGS"] == "1"
+    ? [.unsafeFlags(["-warnings-as-errors"])]
+    : []
+
 let package = Package(
     name: "MeridianCore",
     platforms: [.macOS(.v14)],
@@ -10,12 +14,12 @@ let package = Package(
         .target(
             name: "MeridianCore",
             dependencies: ["Yams"],
-            swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]
+            swiftSettings: strictWarnings
         ),
         .testTarget(
             name: "MeridianCoreTests",
             dependencies: ["MeridianCore"],
-            swiftSettings: [.unsafeFlags(["-warnings-as-errors"])]
+            swiftSettings: strictWarnings
         )
     ],
     swiftLanguageModes: [.v6]

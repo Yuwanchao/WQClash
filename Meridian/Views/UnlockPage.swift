@@ -164,7 +164,7 @@ private struct UnlockServiceCard: View {
                 HStack(spacing: 9.5) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                            .fill(dark ? Color.white.opacity(0.065) : Color.white)
+                            .fill(MeridianSurfaceFill.iconBadge(dark: dark))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                                     .strokeBorder(P.borderStrong.opacity(0.75), lineWidth: 0.65)

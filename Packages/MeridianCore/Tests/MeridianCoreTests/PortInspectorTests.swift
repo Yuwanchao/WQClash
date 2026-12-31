@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import MeridianCore
 
@@ -283,24 +284,20 @@ struct PortInspectorTests {
         #expect(ContinuousClock.now - started < .seconds(2))
     }
 
-    @Test func outputCollectsMultiChunkStdoutConcurrentlyWithoutDataLoss() async {
-        let script = "i=0; while [ $i -lt 500 ]; do printf '%0200d\\n' \"$i\"; i=$((i+1)); done"
+    @Test func outputCollectsMultiChunkStdoutConcurrentlyWithoutDataLoss() {
+        let script = "BEGIN { for (i = 0; i < 500; i++) printf \"%0200d\\n\", i }"
         let expected = (0..<500).map { index in
             let digits = String(index)
             return String(repeating: "0", count: max(0, 200 - digits.count)) + digits + "\n"
         }.joined()
-        let results = await withTaskGroup(of: String?.self) { group in
-            for _ in 0..<4 {
-                group.addTask {
-                    PortInspector.output("/bin/sh", ["-c", script], timeout: 5.0)
-                }
-            }
-            var collected: [String?] = []
-            for await item in group { collected.append(item) }
-            return collected
+        let results = OSAllocatedUnfairLock(initialState: [String?](repeating: nil, count: 4))
+        DispatchQueue.concurrentPerform(iterations: 4) { slot in
+            let output = PortInspector.output("/usr/bin/awk", [script], timeout: 5.0)
+            results.withLock { $0[slot] = output }
         }
-        #expect(results.count == 4)
-        for item in results {
+        let collected = results.withLock { $0 }
+        #expect(collected.count == 4)
+        for item in collected {
             #expect(item == expected)
         }
     }
