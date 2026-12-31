@@ -24,10 +24,15 @@ private struct MockProxyEntry: Encodable, Sendable {
 /// Loopback-only mock Mihomo controller for verifying HTTP request counts and
 /// route selection behavior without spawning an external binary.
 private final class MockMihomoController: Sendable {
+    struct PutCall: Equatable, Sendable {
+        let group: String
+        let member: String
+    }
+
     private struct State: Sendable {
         var proxies: [String: MockProxyEntry]
         var proxiesGetCount = 0
-        var putCalls: [(String, String)] = []
+        var putCalls: [PutCall] = []
     }
 
     private let listener: NWListener
@@ -69,14 +74,14 @@ private final class MockMihomoController: Sendable {
                         let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
                         var response = Data(header.utf8)
                         response.append(payload)
-                        try await conn.write(response)
+                        try await Self.writeFinal(response, to: conn)
                     } else if method == "PUT", path.hasPrefix("/proxies/") {
                         let rawGroup = String(path.dropFirst("/proxies/".count))
                         let groupName = rawGroup.removingPercentEncoding ?? rawGroup
                         struct SelectBody: Decodable { let name: String }
                         if let decoded = try? JSONDecoder().decode(SelectBody.self, from: body) {
                             let ok: Bool = state.withLock { current in
-                                current.putCalls.append((groupName, decoded.name))
+                                current.putCalls.append(PutCall(group: groupName, member: decoded.name))
                                 guard var entry = current.proxies[groupName],
                                       entry.all?.contains(decoded.name) == true else {
                                     return false
@@ -86,13 +91,14 @@ private final class MockMihomoController: Sendable {
                                 return true
                             }
                             let status = ok ? "204 No Content" : "400 Bad Request"
-                            try await conn.write(Data("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                            try await Self.writeFinal(Data("HTTP/1.1 \(status)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: conn)
                         } else {
-                            try await conn.write(Data("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                            try await Self.writeFinal(Data("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: conn)
                         }
                     } else {
-                        try await conn.write(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                        try await Self.writeFinal(Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8), to: conn)
                     }
+                    _ = try? await conn.readBytes()
                 } catch {
                     return
                 }
@@ -114,7 +120,7 @@ private final class MockMihomoController: Sendable {
         state.withLock { $0.proxiesGetCount }
     }
 
-    var putCalls: [(String, String)] {
+    var putCalls: [PutCall] {
         state.withLock { $0.putCalls }
     }
 
@@ -124,6 +130,15 @@ private final class MockMihomoController: Sendable {
 
     func stop() { listener.cancel() }
     deinit { listener.cancel() }
+
+    private static func writeFinal(_ data: Data, to conn: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            conn.send(content: data, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            })
+        }
+    }
 
     private static func readHTTPRequest(from conn: NWConnection) async throws -> (method: String, path: String, body: Data) {
         let separator = Data("\r\n\r\n".utf8)
@@ -375,8 +390,8 @@ struct CatalogueCacheTests {
         #expect(afterWarmSwitch.selected(in: "Main") == "NodeC")
         #expect(server.proxiesGetCount == 2)
         #expect(server.putCalls.count == 2)
-        #expect(server.putCalls[0] == ("Sub", "NodeC"))
-        #expect(server.putCalls[1] == ("Main", "Sub"))
+        #expect(server.putCalls[0] == MockMihomoController.PutCall(group: "Sub", member: "NodeC"))
+        #expect(server.putCalls[1] == MockMihomoController.PutCall(group: "Main", member: "Sub"))
 
         // External mutation adds a new node not present in the cached catalogue.
         server.updateProxies { current in
@@ -388,7 +403,7 @@ struct CatalogueCacheTests {
         let afterFallbackSwitch = try await client.select(node: "NodeD", group: "Main")
         #expect(afterFallbackSwitch.selected(in: "Main") == "NodeD")
         #expect(server.proxiesGetCount == 4)
-        #expect(server.putCalls.last.map { $0 == ("Main", "NodeD") } == true)
+        #expect(server.putCalls.last == MockMihomoController.PutCall(group: "Main", member: "NodeD"))
 
         // Selecting a nonexistent node falls back once and throws staleSelection.
         await #expect(throws: MeridianError.staleSelection) {
