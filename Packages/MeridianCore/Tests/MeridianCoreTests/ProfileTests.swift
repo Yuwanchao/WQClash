@@ -16,6 +16,83 @@ private actor TestSource: SubscriptionSource {
     private(set) var latestURL: String?
 }
 
+private actor DelayedTestSource: SubscriptionSource {
+    enum Behavior: Sendable {
+        case succeed(yaml: String, delay: Duration = .zero)
+        case fail(error: any Error, delay: Duration = .zero)
+    }
+
+    private var defaultDelay: Duration
+    private var defaultYAML: String
+    private var behaviors: [String: Behavior] = [:]
+    private(set) var active = 0
+    private(set) var peak = 0
+    private(set) var startedCount = 0
+    private var startedTarget: Int?
+    private var startedContinuation: CheckedContinuation<Void, Never>?
+
+    init(defaultDelay: Duration = .zero, defaultYAML: String = ProfileTests.sample) {
+        self.defaultDelay = defaultDelay
+        self.defaultYAML = defaultYAML
+    }
+
+    func setDefaultDelay(_ delay: Duration) {
+        defaultDelay = delay
+    }
+
+    func setBehavior(_ behavior: Behavior, for url: String) {
+        behaviors[url] = behavior
+    }
+
+    func resetMetrics() {
+        active = 0
+        peak = 0
+        startedCount = 0
+    }
+
+    func waitForStartedCount(_ target: Int) async {
+        if startedCount >= target { return }
+        await withCheckedContinuation { continuation in
+            if startedCount >= target {
+                continuation.resume()
+            } else {
+                startedTarget = target
+                startedContinuation = continuation
+            }
+        }
+    }
+
+    func download(_ url: URL) async throws -> RemoteDocument {
+        let key = url.absoluteString
+        let behavior = behaviors[key] ?? .succeed(yaml: defaultYAML, delay: defaultDelay)
+        startedCount += 1
+        active += 1
+        if active > peak { peak = active }
+        if let target = startedTarget, startedCount >= target, let continuation = startedContinuation {
+            startedTarget = nil
+            startedContinuation = nil
+            continuation.resume()
+        }
+        defer { active -= 1 }
+
+        switch behavior {
+        case .succeed(let yaml, let delay):
+            if delay > .zero {
+                try await Task.sleep(for: delay)
+            }
+            return RemoteDocument(
+                yaml: yaml,
+                info: "upload=1073741824; download=2147483648; total=10737418240; expire=2000000000"
+            )
+        case .fail(let error, let delay):
+            if delay > .zero {
+                try await Task.sleep(for: delay)
+            }
+            throw error
+        }
+    }
+}
+
 struct ProfileTests {
     @Test func doesNotTrustLocationsWrittenBySharedTunnels() async throws {
         let root = Fixtures.directory
@@ -356,5 +433,132 @@ struct ProfileTests {
                 _ = try ConfigBuilder.count(groupProbe)
             }
         }
+    }
+
+    @Test func refreshAllRunsConcurrentlyWithinBoundAndImprovesLatency() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = DelayedTestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+
+        var ids: [UUID] = []
+        for index in 0..<6 {
+            let record = try await vault.addRemote(
+                name: "远程-\(index)",
+                address: "https://example.invalid/sub-\(index)"
+            )
+            ids.append(record.id)
+        }
+
+        await source.setDefaultDelay(.milliseconds(200))
+        await source.resetMetrics()
+        let boundedResult = await vault.refreshAll(ids, maxConcurrency: 3)
+        #expect(boundedResult.firstError == nil)
+        #expect(boundedResult.updatedIDs == Set(ids))
+        let boundedPeak = await source.peak
+        #expect(boundedPeak > 1 && boundedPeak <= 3)
+
+        let fourIDs = Array(ids.prefix(4))
+        await source.resetMetrics()
+        let sequentialStart = ContinuousClock.now
+        let sequentialResult = await vault.refreshAll(fourIDs, maxConcurrency: 1)
+        let sequentialElapsed = ContinuousClock.now - sequentialStart
+        #expect(sequentialResult.firstError == nil)
+        #expect(sequentialResult.updatedIDs == Set(fourIDs))
+        #expect(await source.peak == 1)
+        #expect(sequentialElapsed >= .milliseconds(800))
+
+        await source.resetMetrics()
+        let concurrentStart = ContinuousClock.now
+        let concurrentResult = await vault.refreshAll(fourIDs, maxConcurrency: 4)
+        let concurrentElapsed = ContinuousClock.now - concurrentStart
+        #expect(concurrentResult.firstError == nil)
+        #expect(concurrentResult.updatedIDs == Set(fourIDs))
+        let concurrentPeak = await source.peak
+        #expect(concurrentPeak > 1 && concurrentPeak <= 4)
+        #expect(concurrentElapsed < .milliseconds(450))
+    }
+
+    @Test func refreshAllDeduplicatesRepeatedIDsPreservingOrder() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = DelayedTestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+
+        let first = try await vault.addRemote(name: "订阅 A", address: "https://example.invalid/dup-a")
+        let second = try await vault.addRemote(name: "订阅 B", address: "https://example.invalid/dup-b")
+
+        await source.setDefaultDelay(.milliseconds(50))
+        await source.resetMetrics()
+        let result = await vault.refreshAll([first.id, second.id, first.id, second.id], maxConcurrency: 4)
+        #expect(result.firstError == nil)
+        #expect(result.updatedIDs == Set([first.id, second.id]))
+        #expect(await source.startedCount == 2)
+    }
+
+    @Test func refreshAllHandlesPartialFailureAndSelectsFirstErrorByInputOrder() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = DelayedTestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+
+        let urls = (0..<4).map { "https://example.invalid/partial-\($0)" }
+        var ids: [UUID] = []
+        for (index, url) in urls.enumerated() {
+            let record = try await vault.addRemote(name: "部分-\(index)", address: url)
+            ids.append(record.id)
+        }
+
+        let updatedYAML = """
+        proxies:
+          - {name: 更新 A, type: http, server: 127.0.0.1, port: 43811}
+          - {name: 更新 B, type: http, server: 127.0.0.1, port: 43812}
+        """
+
+        await source.setBehavior(.succeed(yaml: updatedYAML, delay: .milliseconds(20)), for: urls[0])
+        await source.setBehavior(.succeed(yaml: "proxies: [", delay: .milliseconds(120)), for: urls[1])
+        await source.setBehavior(.succeed(yaml: updatedYAML, delay: .milliseconds(20)), for: urls[2])
+        await source.setBehavior(.fail(error: MeridianError.status(502), delay: .milliseconds(10)), for: urls[3])
+
+        let result = await vault.refreshAll(ids, maxConcurrency: 4)
+        #expect(result.updatedIDs == Set([ids[0], ids[2]]))
+        #expect(result.firstError as? MeridianError == .invalidYAML)
+        #expect(try await vault.content(ids[0]).yaml == updatedYAML)
+        #expect(try await vault.content(ids[1]).yaml == Self.sample)
+        #expect(try await vault.content(ids[2]).yaml == updatedYAML)
+        #expect(try await vault.content(ids[3]).yaml == Self.sample)
+    }
+
+    @Test func refreshAllCancellationStopsSchedulingAndClearsWritingSet() async throws {
+        let root = Fixtures.directory
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = DelayedTestSource()
+        let vault = ProfileVault(root: root, executable: Fixtures.helper, source: source)
+
+        var ids: [UUID] = []
+        for index in 0..<6 {
+            let record = try await vault.addRemote(
+                name: "取消-\(index)",
+                address: "https://example.invalid/cancel-\(index)"
+            )
+            ids.append(record.id)
+        }
+
+        await source.setDefaultDelay(.seconds(5))
+        await source.resetMetrics()
+
+        let task = Task {
+            await vault.refreshAll(ids, maxConcurrency: 2)
+        }
+        await source.waitForStartedCount(2)
+        task.cancel()
+        _ = await task.value
+
+        #expect(await source.startedCount == 2)
+        #expect(await vault.activeWriteCount == 0)
+
+        await source.setDefaultDelay(.zero)
+        try await vault.refresh(ids[0])
+        #expect(await vault.activeWriteCount == 0)
     }
 }
