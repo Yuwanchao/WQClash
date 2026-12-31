@@ -301,64 +301,76 @@ struct UpdateReadyCapsule: View {
     @Bindable var store: AppStore
     @Environment(\.colorScheme) private var scheme
 
+    private var statusAnnouncement: String? {
+        if case .installing(let manifest) = store.updateStatus {
+            return "正在切换 v\(manifest.version)…"
+        } else if let staged = store.visibleReadyUpdate {
+            return "新版本 v\(staged.manifest.version) 已就绪，可重启切换"
+        }
+        return nil
+    }
+
     var body: some View {
         let dark = scheme == .dark
-        if case .installing(let manifest) = store.updateStatus {
-            HStack(spacing: 7) {
-                ProgressView().controlSize(.mini)
-                Text("正在切换 v\(manifest.version)…")
-                    .font(.ui(11.6, .semibold))
-                    .foregroundStyle(P.jadeInk)
-            }
-            .padding(.horizontal, 13)
-            .frame(height: 33)
-            .meridianGlass(.spatialSheet, cornerRadius: 16.5)
-        } else if let staged = store.visibleReadyUpdate {
-            Button {
-                store.showUpdatePopover.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(P.jadeInk)
-                    Text("新版本 v\(staged.manifest.version) 已就绪")
+        Group {
+            if case .installing(let manifest) = store.updateStatus {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.mini)
+                    Text("正在切换 v\(manifest.version)…")
                         .font(.ui(11.6, .semibold))
-                        .foregroundStyle(P.inkPrimary)
-                    Text("重启切换")
-                        .font(.ui(10.8, .bold))
-                        .foregroundStyle(Color.white)
-                        .padding(.horizontal, 7.5)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            Capsule().fill(
-                                LinearGradient(
-                                    colors: [Color(rgb: 0x368868), Color(rgb: 0x25694E)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
+                        .foregroundStyle(P.jadeInk)
+                }
+                .padding(.horizontal, 13)
+                .frame(height: 33)
+                .meridianGlass(.spatialSheet, cornerRadius: 16.5)
+            } else if let staged = store.visibleReadyUpdate {
+                Button {
+                    store.showUpdatePopover.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(P.jadeInk)
+                        Text("新版本 v\(staged.manifest.version) 已就绪")
+                            .font(.ui(11.6, .semibold))
+                            .foregroundStyle(P.inkPrimary)
+                        Text("重启切换")
+                            .font(.ui(10.8, .bold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                Capsule().fill(
+                                    LinearGradient(
+                                        colors: [Color(rgb: 0x368868), Color(rgb: 0x25694E)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
                                 )
                             )
-                        )
+                    }
+                    .padding(.leading, 12)
+                    .padding(.trailing, 7)
+                    .frame(height: 33)
+                    .contentShape(Capsule())
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, 7)
-                .frame(height: 33)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(SoftPress())
-            .focusable(false)
-            .focusEffectDisabled()
-            .meridianGlass(.spatialSheet, cornerRadius: 16.5)
-            .overlay(
-                Capsule()
-                    .strokeBorder(P.jade.opacity(dark ? 0.45 : 0.32), lineWidth: 0.9)
-                    .allowsHitTesting(false)
-            )
-            .accessibilityIdentifier("update.readyCapsule")
-            .help("新版本已在后台静默下载并通过 Ed25519 数字签名校验，点击查看更新详情并重启切换")
-            .meridianPopover(isPresented: $store.showUpdatePopover, arrowEdge: .bottom, scheme: store.theme.scheme) {
-                UpdateReadyPopover(store: store, staged: staged)
+                .buttonStyle(SoftPress())
+                .focusable(false)
+                .focusEffectDisabled()
+                .meridianGlass(.spatialSheet, cornerRadius: 16.5)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(P.jade.opacity(dark ? 0.45 : 0.32), lineWidth: 0.9)
+                        .allowsHitTesting(false)
+                )
+                .accessibilityIdentifier("update.readyCapsule")
+                .help("新版本已在后台静默下载并通过 Ed25519 数字签名校验，点击查看更新详情并重启切换")
+                .meridianPopover(isPresented: $store.showUpdatePopover, arrowEdge: .bottom, scheme: store.theme.scheme) {
+                    UpdateReadyPopover(store: store, staged: staged)
+                }
             }
         }
+        .announceStatus(statusAnnouncement, priority: .status)
     }
 }
 

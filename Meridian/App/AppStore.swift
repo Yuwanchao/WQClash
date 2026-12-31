@@ -315,6 +315,7 @@ enum AppSheet: Identifiable {
         messageTimer?.cancel()
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.17)) { message = text }
+        AccessibilityAnnouncer.announce(text, priority: .status)
         messageTimer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2.6))
             guard !Task.isCancelled else { return }

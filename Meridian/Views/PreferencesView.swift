@@ -81,6 +81,7 @@ struct PreferencesView: View {
             .frame(maxWidth: .infinity, minHeight: 506, maxHeight: 506, alignment: .top)
             if let error = store.issue {
                 Text(error).foregroundStyle(P.roseInk).fixedSize(horizontal:false,vertical:true)
+                    .announceStatus(error, priority: .alert)
             }
             HStack {
                 Button("管理订阅") { store.issue = nil; store.sheet = nil; store.navigate(.subscriptions) }
@@ -361,6 +362,7 @@ struct PreferencesView: View {
             Label(portIssue,systemImage:"exclamationmark.circle.fill")
                 .foregroundStyle(P.roseInk).fixedSize(horizontal:false,vertical:true)
                 .accessibilityIdentifier("settings.port.error")
+                .announceStatus(portIssue, priority: .alert)
         } else {
             Text("HTTP 与 SOCKS5 共用此端口。默认 \(String(LocalEndpoint.defaultPort))，可选 1–65535。检测可查看占用 TCP 和 UDP 的程序。")
                 .foregroundStyle(P.inkSecondary).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
