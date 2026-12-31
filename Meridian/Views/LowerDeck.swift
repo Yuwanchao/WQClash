@@ -138,54 +138,6 @@ struct FlowBadge {
     }
 }
 
-struct HostFlowGroup: Identifiable {
-    let id: String
-    let host: String
-    let chain: String
-    let processSummary: String
-    let count: Int
-    let speed: Double
-    let totalBytes: Int64
-
-    static func aggregate(_ links: [Flow]) -> [HostFlowGroup] {
-        var buckets: [String: (chain: String, process: String, count: Int, speed: Double, bytes: Int64)] = [:]
-        for item in links {
-            let key = item.host.lowercased()
-            if var existing = buckets[key] {
-                if item.speed > existing.speed {
-                    existing.chain = item.displayChain
-                    existing.process = item.process
-                }
-                existing.count += 1
-                existing.speed += item.speed
-                existing.bytes += item.totalBytes
-                buckets[key] = existing
-            } else {
-                buckets[key] = (item.displayChain, item.process, 1, item.speed, item.totalBytes)
-            }
-        }
-        let items = buckets.map { key, v in
-            HostFlowGroup(
-                id: key,
-                host: links.first { $0.host.lowercased() == key }?.host ?? key,
-                chain: v.chain,
-                processSummary: v.process,
-                count: v.count,
-                speed: v.speed,
-                totalBytes: v.bytes
-            )
-        }
-        return items.sorted { a, b in
-            let qa = a.speed >= 4096 ? Int64(a.speed / 2048) : 0
-            let qb = b.speed >= 4096 ? Int64(b.speed / 2048) : 0
-            if qa != qb { return qa > qb }
-            if (a.speed > 64) != (b.speed > 64) { return a.speed > 64 }
-            if a.totalBytes != b.totalBytes { return a.totalBytes > b.totalBytes }
-            return a.id < b.id
-        }
-    }
-}
-
 // MARK: - Bottom-Right Jewel Telemetry Capsule & Expanded Panoramic Popover
 
 struct JewelTelemetryCapsule: View {
@@ -199,6 +151,7 @@ struct JewelTelemetryCapsule: View {
     @Environment(\.colorScheme) private var scheme
 
     private var links: [Flow] { store.proxyEnabled ? store.telemetry.links : [] }
+    private var hostGroups: [HostFlowGroup] { store.proxyEnabled ? store.telemetry.hostGroups : [] }
     private var slotCount: Int { compact ? 2 : 3 }
 
     private struct RawAppMetric {
@@ -216,8 +169,7 @@ struct JewelTelemetryCapsule: View {
         let placeholder: Bool
     }
 
-    private func aggregateByApp(_ currentLinks: [Flow]) -> (map: [String: RawAppMetric], ranked: [RawAppMetric]) {
-        let grouped = HostFlowGroup.aggregate(currentLinks)
+    private func aggregateByApp(_ grouped: [HostFlowGroup]) -> (map: [String: RawAppMetric], ranked: [RawAppMetric]) {
         var byApp: [String: RawAppMetric] = [:]
         for item in grouped {
             let badge = FlowBadge(item.host)
@@ -249,7 +201,7 @@ struct JewelTelemetryCapsule: View {
             if !slotNames.isEmpty { slotNames = [] }
             return
         }
-        let (byApp, ranked) = aggregateByApp(links)
+        let (byApp, ranked) = aggregateByApp(hostGroups)
         for entry in ranked { slotTones[entry.name] = entry.tone }
 
         let maxTracked = 3
@@ -297,7 +249,7 @@ struct JewelTelemetryCapsule: View {
     }
 
     private var fixedSlots: [AppSlotItem] {
-        let (byApp, ranked) = aggregateByApp(links)
+        let (byApp, ranked) = aggregateByApp(hostGroups)
         var names = Array(slotNames.prefix(slotCount))
         if names.isEmpty {
             names = Array(ranked.prefix(slotCount).map(\.name))
@@ -606,7 +558,7 @@ struct FlowCard: View {
     private var links: [Flow] { store.proxyEnabled ? store.telemetry.links : [] }
 
     private var groupedFlows: [HostFlowGroup] {
-        let sorted = HostFlowGroup.aggregate(links)
+        let sorted = store.proxyEnabled ? store.telemetry.hostGroups : []
         guard hoveredFlowID != nil, !frozenHosts.isEmpty else { return sorted }
         let lookup = Dictionary(uniqueKeysWithValues: sorted.map { ($0.id, $0) })
         let pinned = frozenHosts.compactMap { lookup[$0] }

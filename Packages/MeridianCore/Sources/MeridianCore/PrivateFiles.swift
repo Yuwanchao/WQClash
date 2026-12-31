@@ -46,6 +46,21 @@ enum PrivateFiles {
         return bytes
     }
 
+    static func readOptional(_ url: URL, limit: Int) throws -> Data? {
+        var info = stat()
+        if lstat(url.path, &info) != 0 {
+            if errno == ENOENT { return nil }
+            throw MeridianError.fileAccess
+        }
+        return try read(url, limit: limit)
+    }
+
+    static func removeIfExists(_ url: URL) throws {
+        if unlink(url.path) != 0 && errno != ENOENT {
+            throw MeridianError.fileAccess
+        }
+    }
+
     static func sweepStaleRuntimes(in root: URL) {
         guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else {
             return

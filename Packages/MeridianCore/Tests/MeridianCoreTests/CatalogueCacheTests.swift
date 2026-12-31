@@ -232,7 +232,6 @@ struct CatalogueCacheTests {
 
     @Test func classifyMatchesLegacyLiveOutputAcrossAllFixtures() {
         let fixtures: [(String, String, Int?)] = [
-            // GeometryTests fixtures
             ("🇺🇸 美国 CN2 GIA · NTT家宽 · 192.0", "Vless", 155),
             ("⚡ 🇺🇸 美国圣何塞 (直连) [公益]", "Vmess", nil),
             ("新加坡 · 普通(直连) [公益]", "SS", nil),
@@ -296,7 +295,6 @@ struct CatalogueCacheTests {
             ("SYD02", "Vless", nil),
             ("YVR02", "Vless", nil),
             ("GRU02", "Vless", nil),
-            // ResponseTests fixtures
             ("无城市线路", "HTTP", nil),
             ("美国洛杉矶", "Vless", nil),
             ("东京", "Vless", nil),
@@ -304,7 +302,6 @@ struct CatalogueCacheTests {
             ("美国圣何塞", "Vless", nil),
             ("节点 1", "Vless", nil),
             ("🇯🇵 日本东京01", "Vless", nil),
-            // Informational, multipliers, and trailing IP fixtures
             ("剩余流量：88.5 GB", "SS", nil),
             ("套餐到期：2026-12-31", "Vless", 12),
             ("官网：https://example.invalid/us", "Vless", nil),
